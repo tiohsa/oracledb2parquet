@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "runtime": {
+    "startCommand": "uv run oracle2parquet --version",
+    "healthCheck": "uv run oracle2parquet --version",
+    "isolationMode": "ephemeral-process"
+  },
+  "defaultPerformanceBudget": {
+    "maxStartupMs": 5000,
+    "maxActionLatencyMs": 500,
+    "maxFrameRenderMs": 16
+  },
+  "features": [
+    {
+      "id": "reference-example",
+      "summary": "Golden reference feature validating Oracle column metadata to Parquet logical types",
+      "entryPoint": "oracle2parquet.application._reference_example.ValidateTableUseCase",
+      "selectors": {
+        "root": "CLI: oracle2parquet",
+        "primaryAction": "oracle2parquet --version"
+      },
+      "flows": [
+        {
+          "name": "happy-path",
+          "steps": [
+            "Invoke ValidateTableUseCase with supported Oracle columns",
+            "Assert deterministic Parquet schema mapping in uppercase",
+            "Verify CLI --version exits with code 0 within startup budget"
+          ]
+        }
+      ],
+      "invariants": [
+        "Zero unhandled exceptions or stderr errors on --version",
+        "Unsupported Oracle types (CLOB, unbounded NUMBER, TZ timestamps) raise explicit DomainError",
+        "Startup completes within defaultPerformanceBudget.maxStartupMs"
+      ],
+      "performanceBudget": {
+        "maxActionLatencyMs": 300
+      }
+    }
+  ]
+}

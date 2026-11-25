@@ -1,0 +1,6 @@
+# Protect architectural guardrails, LLM rules, and verification harness
+/pyproject.toml @glorydays
+/AGENTS.md @glorydays
+/agents/rules/ @glorydays
+/verification/ @glorydays
+/.github/CODEOWNERS @glorydays

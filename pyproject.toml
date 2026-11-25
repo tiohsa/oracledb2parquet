@@ -1,0 +1,143 @@
+[project]
+name = "oracle2parquet"
+version = "0.1.0"
+description = "Oracle 19c to Apache Parquet bulk extraction tool with Clean Architecture and Agent-First guardrails"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+oracle = ["oracledb>=2.0.0"]
+parquet = ["pyarrow>=15.0.0"]
+
+[dependency-groups]
+dev = [
+  "import-linter>=2.0",
+  "mypy>=1.11",
+  "pytest>=8.3",
+  "ruff>=0.6",
+]
+
+[project.scripts]
+oracle2parquet = "oracle2parquet.adapters.inbound.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/oracle2parquet"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q --strict-markers"
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+strict = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+disallow_any_generics = true
+disallow_untyped_defs = true
+no_implicit_reexport = true
+
+[[tool.mypy.overrides]]
+module = ["oracledb.*", "pyarrow.*"]
+ignore_missing_imports = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+  "E",     # pycodestyle errors
+  "W",     # pycodestyle warnings
+  "F",     # pyflakes
+  "I",     # isort
+  "B",     # flake8-bugbear
+  "UP",    # pyupgrade
+  "PT",    # flake8-pytest-style (test anti-patterns)
+  "TID",   # flake8-tidy-imports
+  "SIM",   # flake8-simplify
+  "RUF",   # ruff-specific rules
+  "PL",    # pylint (complexity / statements)
+  "S",     # flake8-bandit (security)
+]
+ignore = [
+  "S101",  # allow assert in tests (handled via per-file-ignores for src)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"src/**" = ["S101"]
+"tests/**" = [
+  "S105",
+  "S106",
+  "PLR2004",
+]
+"verification/**" = ["S603"]
+
+[tool.ruff.lint.flake8-pytest-style]
+fixture-parentheses = false
+mark-parentheses = false
+raises-extend-require-match-for = ["DomainError", "UnsupportedOracleTypeError", "InvalidTableNameError"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"unittest.mock.patch".msg = "Avoid module-level mocking on internal modules; inject fake/in-memory ports from adapters/outbound/ or test doubles."
+"time.sleep".msg = "Do not call time.sleep directly in domain/application; inject a clock/backoff port from infrastructure/."
+
+[tool.ruff.lint.pylint]
+max-statements = 30
+max-args = 5
+
+[tool.importlinter]
+root_packages = ["oracle2parquet"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Clean Architecture layer dependency direction"
+type = "layers"
+layers = [
+  "oracle2parquet.adapters",
+  "oracle2parquet.application",
+  "oracle2parquet.domain",
+]
+exhaustive = false
+
+[[tool.importlinter.contracts]]
+name = "Domain has zero external or outer-layer dependencies"
+type = "forbidden"
+source_modules = ["oracle2parquet.domain"]
+forbidden_modules = [
+  "oracle2parquet.application",
+  "oracle2parquet.adapters",
+  "oracle2parquet.infrastructure",
+  "oracledb",
+  "pyarrow",
+  "sqlite3",
+]
+
+[[tool.importlinter.contracts]]
+name = "Application does not depend on adapters or infrastructure"
+type = "forbidden"
+source_modules = ["oracle2parquet.application"]
+forbidden_modules = [
+  "oracle2parquet.adapters",
+  "oracle2parquet.infrastructure",
+  "oracledb",
+  "pyarrow",
+  "sqlite3",
+]
+
+[[tool.importlinter.contracts]]
+name = "Features must not import another feature's internal package"
+type = "independence"
+modules = [
+  "oracle2parquet.application._reference_example.internal",
+]
