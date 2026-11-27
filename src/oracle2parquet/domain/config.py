@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeGuard, TypeVar
 
 from oracle2parquet.domain.errors import ConfigurationError
 from oracle2parquet.domain.schema import TableIdentifier
@@ -54,13 +55,25 @@ class OracleCredentials:
         return self.__repr__()
 
 
+_BoundT = TypeVar("_BoundT", int, datetime)
+
+
+def _is_strict_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _validate_positive_int(value: int, name: str) -> None:
-    if isinstance(value, bool) or value <= 0:
+    if not _is_strict_int(value) or value <= 0:
         raise ConfigurationError(f"{name} must be a positive integer")
 
 
+def _validate_non_negative_int(value: int, name: str) -> None:
+    if not _is_strict_int(value) or value < 0:
+        raise ConfigurationError(f"{name} must be non-negative")
+
+
 def _validate_int_boundary(table: TableConfig, value: object, field_name: str) -> int:
-    if not isinstance(value, int) or isinstance(value, bool):
+    if not _is_strict_int(value):
         raise ConfigurationError(
             f"table {table.full_name}: int split_key requires integer {field_name}"
         )
@@ -83,57 +96,71 @@ def _validate_datetime_boundary(table: TableConfig, value: object, field_name: s
     return value
 
 
+def _validate_range_bounds(
+    table: TableConfig,
+    validator: Callable[[TableConfig, object, str], _BoundT],
+) -> None:
+    start = (
+        validator(table, table.range_start, "range_start")
+        if table.range_start is not None
+        else None
+    )
+    end = (
+        validator(table, table.range_end, "range_end")
+        if table.range_end is not None
+        else None
+    )
+    if start is not None and end is not None and start > end:
+        raise ConfigurationError(
+            f"table {table.full_name}: range_start must be less than or equal to range_end"
+        )
+
+
+def _validate_int_chunk_options(table: TableConfig) -> None:
+    if not _is_strict_int(table.chunk_width):
+        raise ConfigurationError(
+            f"table {table.full_name}: int split_key requires integer chunk_width"
+        )
+    if table.chunk_width <= 0:
+        raise ConfigurationError(
+            f"table {table.full_name}: chunk_width must be positive"
+        )
+    _validate_range_bounds(table, _validate_int_boundary)
+
+
+def _validate_datetime_chunk_options(table: TableConfig) -> None:
+    if not isinstance(table.chunk_width, timedelta) or table.chunk_width <= timedelta(0):
+        raise ConfigurationError(
+            f"table {table.full_name}: datetime split_key requires positive timedelta"
+        )
+    _validate_range_bounds(table, _validate_datetime_boundary)
+
+
 def _validate_chunked_options(table: TableConfig) -> None:
     if not table.split_key:
         raise ConfigurationError(
             f"table {table.full_name}: chunked mode requires split_key"
         )
-    if table.split_key_type not in ("int", "datetime"):
-        raise ConfigurationError(
-            f"table {table.full_name}: chunked mode requires split_key_type ('int' or 'datetime')"
-        )
     if table.split_key_type == "int":
-        if not isinstance(table.chunk_width, int) or isinstance(table.chunk_width, bool):
-            raise ConfigurationError(
-                f"table {table.full_name}: int split_key requires integer chunk_width"
-            )
-        if table.chunk_width <= 0:
-            raise ConfigurationError(
-                f"table {table.full_name}: chunk_width must be positive"
-            )
-        start_int = (
-            _validate_int_boundary(table, table.range_start, "range_start")
-            if table.range_start is not None
-            else None
+        _validate_int_chunk_options(table)
+        return
+    if table.split_key_type == "datetime":
+        _validate_datetime_chunk_options(table)
+        return
+    raise ConfigurationError(
+        f"table {table.full_name}: chunked mode requires split_key_type ('int' or 'datetime')"
+    )
+
+
+def _validate_full_options(table: TableConfig, qualified_name: str) -> None:
+    if table.include_null_chunk:
+        raise ConfigurationError(
+            f"table {qualified_name}: include_null_chunk requires chunked mode"
         )
-        end_int = (
-            _validate_int_boundary(table, table.range_end, "range_end")
-            if table.range_end is not None
-            else None
+    if table.range_start is not None or table.range_end is not None:
+        raise ConfigurationError(
+            f"table {qualified_name}: range_start/range_end requires chunked mode"
         )
-        if start_int is not None and end_int is not None and start_int > end_int:
-            raise ConfigurationError(
-                f"table {table.full_name}: range_start must be less than or equal to range_end"
-            )
-    else:
-        if not isinstance(table.chunk_width, timedelta) or table.chunk_width <= timedelta(0):
-            raise ConfigurationError(
-                f"table {table.full_name}: datetime split_key requires positive timedelta"
-            )
-        start_dt = (
-            _validate_datetime_boundary(table, table.range_start, "range_start")
-            if table.range_start is not None
-            else None
-        )
-        end_dt = (
-            _validate_datetime_boundary(table, table.range_end, "range_end")
-            if table.range_end is not None
-            else None
-        )
-        if start_dt is not None and end_dt is not None and start_dt > end_dt:
-            raise ConfigurationError(
-                f"table {table.full_name}: range_start must be less than or equal to range_end"
-            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,14 +193,7 @@ class TableConfig:
         if self.mode == "chunked":
             _validate_chunked_options(self)
         elif self.mode == "full":
-            if self.include_null_chunk:
-                raise ConfigurationError(
-                    f"table {ident.qualified_name}: include_null_chunk requires chunked mode"
-                )
-            if self.range_start is not None or self.range_end is not None:
-                raise ConfigurationError(
-                    f"table {ident.qualified_name}: range_start/range_end requires chunked mode"
-                )
+            _validate_full_options(self, ident.qualified_name)
         else:
             raise ConfigurationError(f"table {ident.qualified_name}: invalid mode {self.mode!r}")
         if self.fetch_size is not None:
@@ -190,6 +210,22 @@ class TableConfig:
     def full_name(self) -> str:
         """Return 'OWNER.TABLE_NAME'."""
         return f"{self.owner}.{self.table_name}"
+
+
+def _validate_parallelism(parallelism: int) -> None:
+    if not _is_strict_int(parallelism) or not (MIN_PARALLELISM <= parallelism <= MAX_PARALLELISM):
+        raise ConfigurationError(
+            f"parallelism must be between {MIN_PARALLELISM} and {MAX_PARALLELISM}"
+        )
+
+
+def _validate_unique_tables(tables: tuple[TableConfig, ...]) -> None:
+    seen: set[TableIdentifier] = set()
+    for table in tables:
+        ident = table.identifier
+        if ident in seen:
+            raise ConfigurationError(f"duplicate table configuration: {ident.qualified_name}")
+        seen.add(ident)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,34 +249,20 @@ class AppConfig:
     tables: tuple[TableConfig, ...] = ()
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.parallelism, bool)
-            or self.parallelism < MIN_PARALLELISM
-            or self.parallelism > MAX_PARALLELISM
-        ):
-            raise ConfigurationError(
-                f"parallelism must be between {MIN_PARALLELISM} and {MAX_PARALLELISM}"
-            )
+        _validate_parallelism(self.parallelism)
         _validate_positive_int(self.fetch_size, "fetch_size")
         _validate_positive_int(self.batch_rows, "batch_rows")
         _validate_positive_int(self.max_batch_bytes, "max_batch_bytes")
         _validate_positive_int(self.max_part_bytes, "max_part_bytes")
         _validate_positive_int(self.max_part_rows, "max_part_rows")
         _validate_positive_int(self.max_chunks, "max_chunks")
-        if isinstance(self.disk_free_threshold_bytes, bool) or self.disk_free_threshold_bytes < 0:
-            raise ConfigurationError("disk_free_threshold_bytes must be non-negative")
-        if isinstance(self.max_retries, bool) or self.max_retries < 0:
-            raise ConfigurationError("max_retries must be non-negative")
+        _validate_non_negative_int(self.disk_free_threshold_bytes, "disk_free_threshold_bytes")
+        _validate_non_negative_int(self.max_retries, "max_retries")
         if self.retry_backoff_seconds < 0:
             raise ConfigurationError("retry_backoff_seconds must be non-negative")
         if self.log_level not in ("DEBUG", "INFO", "WARN", "ERROR"):
             raise ConfigurationError(f"unsupported log_level {self.log_level!r}")
-        seen: set[TableIdentifier] = set()
-        for table in self.tables:
-            ident = table.identifier
-            if ident in seen:
-                raise ConfigurationError(f"duplicate table configuration: {ident.qualified_name}")
-            seen.add(ident)
+        _validate_unique_tables(self.tables)
 
     def effective_fetch_size(self, table: TableConfig) -> int:
         """Return table-specific fetch_size override or global default."""

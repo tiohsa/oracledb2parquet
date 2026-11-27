@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Literal, TypeGuard
 
 from oracle2parquet.domain.config import ExtractionMode, TableConfig
 from oracle2parquet.domain.errors import ConfigurationError, DomainError, MaxChunksExceededError
@@ -89,51 +90,29 @@ def compute_table_config_hash(table: TableConfig) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _build_int_chunks(
-    min_val: int, max_val: int, width: int, max_range_chunks: int
+def _is_strict_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _build_contiguous_chunks(
+    max_val: BoundaryValue,
+    span: int,
+    step: int,
+    max_range_chunks: int,
+    advance: Callable[[int], BoundaryValue],
 ) -> tuple[ChunkSpec, ...]:
-    if max_val < min_val:
+    if span < 0:
         raise ConfigurationError("max boundary must be greater than or equal to min boundary")
-    span = max_val - min_val
-    count = 1 if span == 0 else (span + width - 1) // width
+    count = 1 if span == 0 else (span + step - 1) // step
     if count > max_range_chunks:
         raise MaxChunksExceededError(
             f"planned chunk count {count} exceeds max_chunks limit {max_range_chunks}"
         )
     chunks: list[ChunkSpec] = []
     for idx in range(count):
-        start = min_val + width * idx
+        start = advance(idx)
         is_final = idx == count - 1
-        end = max_val if is_final else min_val + width * (idx + 1)
-        chunks.append(
-            ChunkSpec(
-                chunk_id=f"c{idx + 1:06d}",
-                kind="range",
-                start=start,
-                end=end,
-                is_final=is_final,
-            )
-        )
-    return tuple(chunks)
-
-
-def _build_datetime_chunks(
-    min_val: datetime, max_val: datetime, width: timedelta, max_range_chunks: int
-) -> tuple[ChunkSpec, ...]:
-    if max_val < min_val:
-        raise ConfigurationError("max boundary must be greater than or equal to min boundary")
-    span_us = (max_val - min_val) // _ONE_MICROSECOND
-    width_us = width // _ONE_MICROSECOND
-    count = 1 if span_us == 0 else (span_us + width_us - 1) // width_us
-    if count > max_range_chunks:
-        raise MaxChunksExceededError(
-            f"planned chunk count {count} exceeds max_chunks limit {max_range_chunks}"
-        )
-    chunks: list[ChunkSpec] = []
-    for idx in range(count):
-        start = min_val + width * idx
-        is_final = idx == count - 1
-        end = max_val if is_final else min_val + width * (idx + 1)
+        end = max_val if is_final else advance(idx + 1)
         chunks.append(
             ChunkSpec(
                 chunk_id=f"c{idx + 1:06d}",
@@ -153,51 +132,54 @@ def _build_range_chunks(
     max_range_chunks: int,
 ) -> tuple[ChunkSpec, ...]:
     if table.split_key_type == "int":
-        if (
-            not isinstance(min_val, int)
-            or isinstance(min_val, bool)
-            or not isinstance(max_val, int)
-            or isinstance(max_val, bool)
-            or not isinstance(table.chunk_width, int)
-        ):
+        width = table.chunk_width
+        if not _is_strict_int(min_val) or not _is_strict_int(max_val) or not _is_strict_int(width):
             raise ConfigurationError(f"table {table.full_name}: expected int boundaries")
-        return _build_int_chunks(min_val, max_val, table.chunk_width, max_range_chunks)
+        return _build_contiguous_chunks(
+            max_val=max_val,
+            span=max_val - min_val,
+            step=width,
+            max_range_chunks=max_range_chunks,
+            advance=lambda idx: min_val + width * idx,
+        )
 
+    dt_width = table.chunk_width
     if (
         not isinstance(min_val, datetime)
         or not isinstance(max_val, datetime)
-        or not isinstance(table.chunk_width, timedelta)
+        or not isinstance(dt_width, timedelta)
     ):
         raise ConfigurationError(f"table {table.full_name}: expected datetime boundaries")
-    return _build_datetime_chunks(min_val, max_val, table.chunk_width, max_range_chunks)
+    return _build_contiguous_chunks(
+        max_val=max_val,
+        span=(max_val - min_val) // _ONE_MICROSECOND,
+        step=dt_width // _ONE_MICROSECOND,
+        max_range_chunks=max_range_chunks,
+        advance=lambda idx: min_val + dt_width * idx,
+    )
 
 
-def build_chunk_plan(
+def _build_full_plan(table: TableConfig, config_hash: str) -> ChunkPlan:
+    full_chunk = ChunkSpec(chunk_id="full", kind="full", start=None, end=None, is_final=True)
+    plan = ChunkPlan(
+        table=table.identifier,
+        config_hash=config_hash,
+        mode="full",
+        initial_min=None,
+        initial_max=None,
+        chunks=(full_chunk,),
+    )
+    verify_chunk_continuity(plan)
+    return plan
+
+
+def _build_chunked_plan(
     table: TableConfig,
+    config_hash: str,
     min_val: BoundaryValue | None,
     max_val: BoundaryValue | None,
     max_chunks: int,
 ) -> ChunkPlan:
-    """Build and verify a deterministic ChunkPlan for a table."""
-    if isinstance(max_chunks, bool) or max_chunks <= 0:
-        raise ConfigurationError("max_chunks must be a positive integer")
-
-    config_hash = compute_table_config_hash(table)
-    if table.mode == "full":
-        full_chunk = ChunkSpec(
-            chunk_id="full", kind="full", start=None, end=None, is_final=True
-        )
-        plan = ChunkPlan(
-            table=table.identifier,
-            config_hash=config_hash,
-            mode="full",
-            initial_min=None,
-            initial_max=None,
-            chunks=(full_chunk,),
-        )
-        verify_chunk_continuity(plan)
-        return plan
-
     null_suffix: tuple[ChunkSpec, ...] = (
         (ChunkSpec(chunk_id="null", kind="null", start=None, end=None, is_final=False),)
         if table.include_null_chunk
@@ -243,6 +225,22 @@ def build_chunk_plan(
     return plan
 
 
+def build_chunk_plan(
+    table: TableConfig,
+    min_val: BoundaryValue | None,
+    max_val: BoundaryValue | None,
+    max_chunks: int,
+) -> ChunkPlan:
+    """Build and verify a deterministic ChunkPlan for a table."""
+    if not _is_strict_int(max_chunks) or max_chunks <= 0:
+        raise ConfigurationError("max_chunks must be a positive integer")
+
+    config_hash = compute_table_config_hash(table)
+    if table.mode == "full":
+        return _build_full_plan(table, config_hash)
+    return _build_chunked_plan(table, config_hash, min_val, max_val, max_chunks)
+
+
 def _verify_range_pair(prev: ChunkSpec, curr: ChunkSpec) -> None:
     if prev.end != curr.start:
         raise DomainError(
@@ -250,20 +248,21 @@ def _verify_range_pair(prev: ChunkSpec, curr: ChunkSpec) -> None:
         )
 
 
+def _is_valid_range_order(
+    chunk_id: str, start: BoundaryValue, end: BoundaryValue, is_final: bool
+) -> bool:
+    if _is_strict_int(start) and _is_strict_int(end):
+        return start <= end if is_final else start < end
+    if isinstance(start, datetime) and isinstance(end, datetime):
+        return start <= end if is_final else start < end
+    raise DomainError(f"range chunk {chunk_id} has mismatched boundary types")
+
+
 def _verify_range_bounds(chunk: ChunkSpec) -> None:
     if chunk.start is None or chunk.end is None:
         raise DomainError(f"range chunk {chunk.chunk_id} must define start and end")
-    if isinstance(chunk.start, int) and isinstance(chunk.end, int):
-        invalid = chunk.start > chunk.end if chunk.is_final else chunk.start >= chunk.end
-        if invalid:
-            raise DomainError(f"range chunk {chunk.chunk_id} has invalid boundary ordering")
-        return
-    if isinstance(chunk.start, datetime) and isinstance(chunk.end, datetime):
-        invalid = chunk.start > chunk.end if chunk.is_final else chunk.start >= chunk.end
-        if invalid:
-            raise DomainError(f"range chunk {chunk.chunk_id} has invalid boundary ordering")
-        return
-    raise DomainError(f"range chunk {chunk.chunk_id} has mismatched boundary types")
+    if not _is_valid_range_order(chunk.chunk_id, chunk.start, chunk.end, chunk.is_final):
+        raise DomainError(f"range chunk {chunk.chunk_id} has invalid boundary ordering")
 
 
 def verify_chunk_continuity(plan: ChunkPlan) -> None:
