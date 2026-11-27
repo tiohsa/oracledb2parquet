@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal
 
 from oracle2parquet.domain.chunking import ChunkPlan, build_chunk_plan
 from oracle2parquet.domain.config import TableConfig
@@ -34,6 +36,19 @@ class PlanTableOutput:
     chunk_plan: ChunkPlan
 
 
+def _is_compatible_split_key_type(
+    mapped_type: ArrowColumnType,
+    split_key_type: Literal["int", "datetime"] | None,
+) -> bool:
+    if split_key_type == "int":
+        return mapped_type.kind == "int64" or (
+            mapped_type.kind == "decimal128" and mapped_type.scale == 0
+        )
+    if split_key_type == "datetime":
+        return mapped_type.kind == "timestamp_us"
+    return False
+
+
 def _validate_split_key_column(
     table: TableConfig,
     schema_map: dict[str, ArrowColumnType],
@@ -44,19 +59,10 @@ def _validate_split_key_column(
             f"split_key {split_key!r} not found in table {table.full_name!r}"
         )
     mapped_type = schema_map[split_key]
-    if table.split_key_type == "int":
-        is_integer_type = mapped_type.kind == "int64" or (
-            mapped_type.kind == "decimal128" and mapped_type.scale == 0
-        )
-        if not is_integer_type:
-            raise ConfigurationError(
-                f"split_key {split_key!r} in {table.full_name!r} has incompatible type "
-                f"{mapped_type.logical_name!r} for split_key_type='int'"
-            )
-    elif mapped_type.kind != "timestamp_us":
+    if not _is_compatible_split_key_type(mapped_type, table.split_key_type):
         raise ConfigurationError(
             f"split_key {split_key!r} in {table.full_name!r} has incompatible type "
-            f"{mapped_type.logical_name!r} for split_key_type='datetime'"
+            f"{mapped_type.logical_name!r} for split_key_type={table.split_key_type!r}"
         )
     return split_key
 
@@ -72,6 +78,21 @@ class PlanTableUseCase:
         self._schema_catalog = schema_catalog
         self._min_max_provider = min_max_provider
 
+    def _resolve_min_max(
+        self,
+        table: TableConfig,
+        schema_map: dict[str, ArrowColumnType],
+    ) -> tuple[int | datetime | None, int | datetime | None]:
+        if table.mode != "chunked":
+            return None, None
+        split_key = _validate_split_key_column(table, schema_map)
+        return self._min_max_provider.get_min_max(
+            table.identifier,
+            split_key,
+            range_start=table.range_start,
+            range_end=table.range_end,
+        )
+
     def execute(self, request: PlanTableInput) -> PlanTableOutput:
         """Validate columns, verify split key, and compute a deterministic ChunkPlan."""
         table_id = request.table.identifier
@@ -82,18 +103,7 @@ class PlanTableUseCase:
             )
 
         arrow_schema = tuple((col.name, map_oracle_column_type(col)) for col in columns)
-        schema_map = dict(arrow_schema)
-
-        if request.table.mode == "chunked":
-            split_key = _validate_split_key_column(request.table, schema_map)
-            min_val, max_val = self._min_max_provider.get_min_max(
-                table_id,
-                split_key,
-                range_start=request.table.range_start,
-                range_end=request.table.range_end,
-            )
-        else:
-            min_val, max_val = None, None
+        min_val, max_val = self._resolve_min_max(request.table, dict(arrow_schema))
 
         chunk_plan = build_chunk_plan(
             table=request.table,

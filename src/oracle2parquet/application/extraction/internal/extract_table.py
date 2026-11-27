@@ -22,8 +22,6 @@ from oracle2parquet.domain.config import (
 from oracle2parquet.domain.errors import (
     DiskSpaceExhaustedError,
     ExtractionAbortedError,
-    PermanentOracleError,
-    RowCountMismatchError,
     TransientOracleError,
 )
 from oracle2parquet.domain.ports import (
@@ -126,13 +124,8 @@ class ExtractTableUseCase:
         recovered = self._deps.state_repo.recover_incomplete_chunks(table_id, request.output_dir)
 
         states = self._deps.state_repo.list_chunks(table_id)
-        skipped_count = sum(1 for s in states if s.status == "completed")
-        pending_main = [
-            s.chunk for s in states if s.status != "completed" and s.chunk.kind != "null"
-        ]
-        pending_null = [
-            s.chunk for s in states if s.status != "completed" and s.chunk.kind == "null"
-        ]
+        skipped_count = sum(1 for state in states if state.status == "completed")
+        pending_main, pending_null = self._partition_pending_chunks(states)
 
         self._run_main_phase(request, pending_main)
         for null_chunk in pending_null:
@@ -143,6 +136,21 @@ class ExtractTableUseCase:
         final_states = self._deps.state_repo.list_chunks(table_id)
         return self._build_output(table_id, final_states, skipped_count, recovered)
 
+    @staticmethod
+    def _partition_pending_chunks(
+        states: tuple[ChunkStateRecord, ...],
+    ) -> tuple[list[ChunkSpec], list[ChunkSpec]]:
+        pending_main: list[ChunkSpec] = []
+        pending_null: list[ChunkSpec] = []
+        for state in states:
+            if state.status == "completed":
+                continue
+            if state.chunk.kind == "null":
+                pending_null.append(state.chunk)
+            else:
+                pending_main.append(state.chunk)
+        return pending_main, pending_null
+
     def _run_main_phase(
         self, request: ExtractTableInput, chunks: list[ChunkSpec]
     ) -> None:
@@ -152,16 +160,20 @@ class ExtractTableUseCase:
             for chunk in chunks:
                 self._extract_chunk_with_retries(request, chunk)
             return
+        self._run_chunks_parallel(request, chunks)
 
+    def _run_chunks_parallel(
+        self, request: ExtractTableInput, chunks: list[ChunkSpec]
+    ) -> None:
         first_error: Exception | None = None
         with ThreadPoolExecutor(max_workers=request.parallelism) as pool:
             futures: list[Future[None]] = [
                 pool.submit(self._extract_chunk_with_retries, request, chunk)
                 for chunk in chunks
             ]
-            for fut in as_completed(futures):
-                exc = fut.exception()
-                if exc is not None and isinstance(exc, Exception):
+            for future in as_completed(futures):
+                exc = future.exception()
+                if isinstance(exc, Exception):
                     first_error = self._select_higher_priority_error(first_error, exc)
         if first_error is not None:
             self._raise_prioritized_error(first_error)
@@ -182,15 +194,12 @@ class ExtractTableUseCase:
                 self._handle_disk_exhausted(request, chunk.chunk_id, exc)
                 raise
             except ExtractionAbortedError:
-                self._handle_abort(request, chunk.chunk_id)
+                self._reset_chunk_to_pending(request, chunk.chunk_id)
                 self._raise_if_stopped()
                 raise
             except TransientOracleError as exc:
                 if self._handle_transient_error(request, chunk.chunk_id, attempt, exc):
                     continue
-                raise
-            except (PermanentOracleError, RowCountMismatchError) as exc:
-                self._deps.state_repo.mark_chunk_failed(table_id, chunk.chunk_id, str(exc))
                 raise
             except Exception as exc:
                 self._deps.state_repo.mark_chunk_failed(table_id, chunk.chunk_id, str(exc))
@@ -205,7 +214,7 @@ class ExtractTableUseCase:
     ) -> bool:
         table_id = request.table.identifier
         if self._is_stopped():
-            self._handle_abort(request, chunk_id)
+            self._reset_chunk_to_pending(request, chunk_id)
             self._raise_if_stopped()
         self._cleanup_single_chunk(request, chunk_id)
         if attempt < request.max_retries:
@@ -220,7 +229,7 @@ class ExtractTableUseCase:
     ) -> None:
         table_id = request.table.identifier
         self._deps.state_repo.mark_chunk_running(table_id, chunk.chunk_id)
-        write_req = ChunkWriteRequest(
+        write_request = ChunkWriteRequest(
             table=table_id,
             chunk=chunk,
             schema=request.arrow_schema,
@@ -233,9 +242,13 @@ class ExtractTableUseCase:
                 table_id, request.columns, chunk, request.fetch_size
             )
             checked_batches = self._guard_batches(raw_batches)
-            result = self._deps.parquet_writer.write_chunk(write_req, checked_batches)
+            write_result = self._deps.parquet_writer.write_chunk(
+                write_request, checked_batches
+            )
             self._raise_if_stopped()
-            self._deps.state_repo.mark_chunk_completed(table_id, chunk.chunk_id, result)
+            self._deps.state_repo.mark_chunk_completed(
+                table_id, chunk.chunk_id, write_result
+            )
         finally:
             self._deps.parquet_writer.release_memory()
 
@@ -253,21 +266,21 @@ class ExtractTableUseCase:
         try:
             self._deps.disk_monitor.ensure_free_space(request.output_dir, required)
         except DiskSpaceExhaustedError as exc:
-            if self._deps.stop_controller is not None:
-                self._deps.stop_controller.request_stop("disk_guard", str(exc))
-                self._deps.stop_controller.cancel_active_connections()
+            self._trigger_disk_guard_stop(exc)
             raise
 
     def _handle_disk_exhausted(
         self, request: ExtractTableInput, chunk_id: str, exc: DiskSpaceExhaustedError
     ) -> None:
+        self._trigger_disk_guard_stop(exc)
+        self._reset_chunk_to_pending(request, chunk_id)
+
+    def _trigger_disk_guard_stop(self, exc: DiskSpaceExhaustedError) -> None:
         if self._deps.stop_controller is not None:
             self._deps.stop_controller.request_stop("disk_guard", str(exc))
             self._deps.stop_controller.cancel_active_connections()
-        self._cleanup_single_chunk(request, chunk_id)
-        self._deps.state_repo.mark_chunk_pending(request.table.identifier, chunk_id)
 
-    def _handle_abort(self, request: ExtractTableInput, chunk_id: str) -> None:
+    def _reset_chunk_to_pending(self, request: ExtractTableInput, chunk_id: str) -> None:
         self._cleanup_single_chunk(request, chunk_id)
         self._deps.state_repo.mark_chunk_pending(request.table.identifier, chunk_id)
 
@@ -288,31 +301,30 @@ class ExtractTableUseCase:
         )
 
     def _raise_if_stopped(self) -> None:
-        ctrl = self._deps.stop_controller
-        if ctrl is None or not ctrl.is_stopped():
+        stop_controller = self._deps.stop_controller
+        if stop_controller is None or not stop_controller.is_stopped():
             return
-        if ctrl.reason == "disk_guard":
+        if stop_controller.reason == "disk_guard":
             raise DiskSpaceExhaustedError(
-                ctrl.error_message or "disk space guard triggered coordinated stop"
+                stop_controller.error_message
+                or "disk space guard triggered coordinated stop"
             )
         raise ExtractionAbortedError(
-            ctrl.error_message or "extraction aborted by stop signal"
+            stop_controller.error_message or "extraction aborted by stop signal"
         )
 
     def _select_higher_priority_error(
         self, current: Exception | None, candidate: Exception
     ) -> Exception:
-        if current is None:
-            return candidate
-        if isinstance(candidate, DiskSpaceExhaustedError):
+        if current is None or isinstance(candidate, DiskSpaceExhaustedError):
             return candidate
         return current
 
     def _raise_prioritized_error(self, error: Exception) -> None:
-        ctrl = self._deps.stop_controller
-        if ctrl is not None and ctrl.reason == "disk_guard":
+        stop_controller = self._deps.stop_controller
+        if stop_controller is not None and stop_controller.reason == "disk_guard":
             raise DiskSpaceExhaustedError(
-                ctrl.error_message or str(error)
+                stop_controller.error_message or str(error)
             ) from error
         raise error
 
@@ -323,8 +335,8 @@ class ExtractTableUseCase:
         skipped_count: int,
         recovered: tuple[str, ...],
     ) -> ExtractTableOutput:
-        total_rows = sum(s.row_count for s in final_states)
-        completed_count = sum(1 for s in final_states if s.status == "completed")
+        total_rows = sum(state.row_count for state in final_states)
+        completed_count = sum(1 for state in final_states if state.status == "completed")
         return ExtractTableOutput(
             table=table_id,
             total_rows=total_rows,
