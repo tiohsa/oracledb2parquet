@@ -162,6 +162,60 @@ def _seed_tables(dsn: str, system_password: str, reader_password: str) -> None:
             "BAD_CLOB",
             "CREATE TABLE E2E_APP.BAD_CLOB (ID NUMBER(10, 0) NOT NULL, PAYLOAD CLOB)",
         )
+        _recreate_table(
+            conn,
+            "TYPES_TBL",
+            """
+            CREATE TABLE E2E_APP.TYPES_TBL (
+                ID NUMBER(10, 0) NOT NULL,
+                BIG_NUM NUMBER(38, 0) NOT NULL,
+                CODE CHAR(8) NOT NULL,
+                NCODE NCHAR(8) NOT NULL,
+                TS3 TIMESTAMP(3) NOT NULL,
+                OPT_TXT VARCHAR2(16)
+            )
+            """,
+        )
+        _recreate_table(
+            conn,
+            "ALL_NULL_TBL",
+            """
+            CREATE TABLE E2E_APP.ALL_NULL_TBL (
+                ID NUMBER(10, 0),
+                VAL VARCHAR2(16) NOT NULL
+            )
+            """,
+        )
+        _recreate_table(
+            conn,
+            "BULK_TBL",
+            """
+            CREATE TABLE E2E_APP.BULK_TBL (
+                ID NUMBER(10, 0) NOT NULL,
+                PAYLOAD VARCHAR2(64) NOT NULL
+            )
+            """,
+        )
+        _recreate_table(
+            conn,
+            "BAD_UNBOUNDED_NUM",
+            "CREATE TABLE E2E_APP.BAD_UNBOUNDED_NUM (ID NUMBER(10, 0) NOT NULL, VAL NUMBER)",
+        )
+        _recreate_table(
+            conn,
+            "BAD_TS9",
+            "CREATE TABLE E2E_APP.BAD_TS9 (ID NUMBER(10, 0) NOT NULL, TS TIMESTAMP(9))",
+        )
+        _recreate_table(
+            conn,
+            "BAD_TS_TZ",
+            """
+            CREATE TABLE E2E_APP.BAD_TS_TZ (
+                ID NUMBER(10, 0) NOT NULL,
+                TS TIMESTAMP(6) WITH TIME ZONE
+            )
+            """,
+        )
         with conn.cursor() as cur:
             cur.setinputsizes(
                 None, None, None, oracledb.DB_TYPE_DATE, oracledb.DB_TYPE_TIMESTAMP, None
@@ -206,6 +260,42 @@ def _seed_tables(dsn: str, system_password: str, reader_password: str) -> None:
             cur.executemany(
                 "INSERT INTO E2E_APP.ITEMS VALUES (:1, :2)",
                 [(101, "Alpha"), (102, "日本語アイテム")],
+            )
+            cur.setinputsizes(
+                None, None, None, None, oracledb.DB_TYPE_TIMESTAMP, None
+            )
+            cur.executemany(
+                "INSERT INTO E2E_APP.TYPES_TBL VALUES (:1, :2, :3, :4, :5, :6)",
+                [
+                    (
+                        1,
+                        Decimal("12345678901234567890123456789012345678"),
+                        "AB",
+                        "日本語",
+                        datetime(2026, 2, 1, 10, 20, 30, 123000),
+                        "",
+                    ),
+                    (
+                        2,
+                        Decimal("-98765432109876543210987654321098765432"),
+                        "XYZ",
+                        "TEST",
+                        datetime(2026, 2, 2, 0, 0, 0, 0),
+                        "present",
+                    ),
+                ],
+            )
+            cur.executemany(
+                "INSERT INTO E2E_APP.ALL_NULL_TBL VALUES (:1, :2)",
+                [(None, "n1"), (None, "n2")],
+            )
+            cur.execute(
+                """
+                INSERT /*+ APPEND */ INTO E2E_APP.BULK_TBL
+                SELECT LEVEL, RPAD('row-' || TO_CHAR(LEVEL), 40, 'x')
+                FROM DUAL
+                CONNECT BY LEVEL <= 25000
+                """
             )
         conn.commit()
 
