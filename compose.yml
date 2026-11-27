@@ -1,0 +1,21 @@
+# Dedicated disposable fixtures. Always supply a unique project name (-p).
+# No container_name or external volumes: never reuse the developer stack.
+services:
+  oracle-db:
+    image: container-registry.oracle.com/database/free:latest
+    ports:
+      - "127.0.0.1:1521:1521"
+    environment:
+      ORACLE_PWD: ${E2E_ORACLE_PASSWORD:?Set the disposable Oracle fixture password}
+    volumes:
+      - oracle_data:/opt/oracle/oradata
+      - ./docker/oracle:/opt/oracle/scripts/startup:ro
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/oracle/scripts/base/checkDBStatus.sh >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    restart: "no"
+volumes:
+  oracle_data:

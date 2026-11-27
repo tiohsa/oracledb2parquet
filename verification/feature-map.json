@@ -37,6 +37,86 @@
       "performanceBudget": {
         "maxActionLatencyMs": 300
       }
+    },
+    {
+      "id": "cli-validate",
+      "summary": "Pre-flight validation of TOML config, Oracle schema allowlist, chunk plan max_chunks, and disk space",
+      "entryPoint": "oracle2parquet.adapters.inbound.cli.main",
+      "selectors": {
+        "root": "CLI: oracle2parquet",
+        "primaryAction": "oracle2parquet --config <path> --validate"
+      },
+      "flows": [
+        {
+          "name": "validate-happy-path",
+          "steps": [
+            "Load TOML config and env credentials without writing Parquet files",
+            "Validate Oracle column allowlist and chunk plan continuity",
+            "Verify free disk space meets threshold + parallelism * max_part_bytes"
+          ]
+        }
+      ],
+      "invariants": [
+        "Exits with code 0 on valid configuration and schema",
+        "Exits with code 1 on CLI syntax error, unsupported Oracle type, or max_chunks exceeded",
+        "Exits with code 3 when disk free space is below required threshold"
+      ],
+      "performanceBudget": {
+        "maxActionLatencyMs": 5000
+      }
+    },
+    {
+      "id": "cli-extract-and-resume",
+      "summary": "Chunked/full extraction to ZSTD Parquet v2.6 with SQLite resume, staged evacuation safety, and manifest verification",
+      "entryPoint": "oracle2parquet.adapters.inbound.cli.main",
+      "selectors": {
+        "root": "CLI: oracle2parquet",
+        "primaryAction": "oracle2parquet --config <path> [--table OWNER.TABLE] [--verify-count]"
+      },
+      "flows": [
+        {
+          "name": "extract-evacuate-resume-manifest",
+          "steps": [
+            "Recover incomplete chunks and execute range chunks then IS NULL chunk",
+            "Verify Parquet footer row counts before atomic promotion and SQLite commit",
+            "Publish atomic table manifest JSON and ready.jsonl notification list"
+          ]
+        }
+      ],
+      "invariants": [
+        "Exits with code 0 on completion, 1 on verification/hash/config error, 2 on SIGTERM/SIGINT, 3 on disk guard",
+        "Completed chunks remain skipped even after local Parquet files are evacuated",
+        "Credentials are redacted in all logs and tracebacks"
+      ],
+      "performanceBudget": {
+        "maxActionLatencyMs": 5000
+      }
+    },
+    {
+      "id": "cli-reset-table",
+      "summary": "Isolated reset of a single table's SQLite state, output directory, staging, and manifest",
+      "entryPoint": "oracle2parquet.adapters.inbound.cli.main",
+      "selectors": {
+        "root": "CLI: oracle2parquet",
+        "primaryAction": "oracle2parquet --config <path> --reset-table OWNER.TABLE"
+      },
+      "flows": [
+        {
+          "name": "reset-single-table",
+          "steps": [
+            "Delete SQLite table_runs, chunks, and chunk_files for target table only",
+            "Remove target table output directory, staging directory, and manifest JSON",
+            "Preserve all other tables' state and output artifacts untouched"
+          ]
+        }
+      ],
+      "invariants": [
+        "Exits with code 0 on successful reset",
+        "Zero side effects on unrelated tables"
+      ],
+      "performanceBudget": {
+        "maxActionLatencyMs": 1000
+      }
     }
   ]
 }

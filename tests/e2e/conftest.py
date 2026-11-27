@@ -1,0 +1,243 @@
+"""Session fixtures managing a disposable Oracle Free Docker container for E2E tests."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import secrets
+import shutil
+import time
+from collections.abc import Iterator
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+
+import oracledb
+import pytest
+
+from oracle2parquet.infrastructure.backoff import SleepBackoff
+from tests.e2e.helpers import OracleE2EEnv
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DSN = "127.0.0.1:1521/FREEPDB1"
+
+
+def _docker_executable() -> str:
+    docker_bin = shutil.which("docker")
+    if docker_bin is None:
+        raise RuntimeError("docker executable not found in PATH")
+    return docker_bin
+
+
+async def _run_compose_async(
+    docker_bin: str,
+    cmd: list[str],
+    env: dict[str, str],
+) -> int:
+    proc = await asyncio.create_subprocess_exec(docker_bin, *cmd, env=env)
+    return await proc.wait()
+
+
+def _run_compose(
+    docker_bin: str,
+    project_name: str,
+    compose_args: list[str],
+    env: dict[str, str],
+) -> None:
+    cmd = [
+        "compose",
+        "-p",
+        project_name,
+        "--project-directory",
+        str(REPO_ROOT),
+        "-f",
+        str(REPO_ROOT / "compose.yml"),
+        *compose_args,
+    ]
+    rc = asyncio.run(_run_compose_async(docker_bin, cmd, env))
+    if rc != 0:
+        raise RuntimeError(f"docker compose {' '.join(compose_args)} failed with exit code {rc}")
+
+
+def _wait_for_oracle(dsn: str, password: str, timeout_s: float = 180.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    backoff = SleepBackoff()
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            with oracledb.connect(user="SYSTEM", password=password, dsn=dsn) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1 FROM DUAL")
+                    cur.fetchone()
+                return
+        except Exception as exc:
+            last_err = exc
+            backoff.sleep(3.0)
+    raise RuntimeError(f"Oracle Free did not become ready within {timeout_s}s: {last_err}")
+
+
+def _ensure_users(conn: oracledb.Connection, reader_password: str) -> None:
+    app_pwd = secrets.token_urlsafe(16)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            DECLARE
+                v_cnt NUMBER;
+            BEGIN
+                SELECT COUNT(*) INTO v_cnt FROM dba_users WHERE username = 'E2E_APP';
+                IF v_cnt = 0 THEN
+                    EXECUTE IMMEDIATE 'CREATE USER E2E_APP IDENTIFIED BY "' || :1 || '"';
+                    EXECUTE IMMEDIATE 'GRANT CREATE SESSION, CREATE TABLE TO E2E_APP';
+                    EXECUTE IMMEDIATE 'ALTER USER E2E_APP QUOTA UNLIMITED ON USERS';
+                END IF;
+                SELECT COUNT(*) INTO v_cnt FROM dba_users WHERE username = 'E2E_READER';
+                IF v_cnt = 0 THEN
+                    EXECUTE IMMEDIATE 'CREATE USER E2E_READER IDENTIFIED BY "' || :2 || '"';
+                    EXECUTE IMMEDIATE 'GRANT CREATE SESSION TO E2E_READER';
+                ELSE
+                    EXECUTE IMMEDIATE 'ALTER USER E2E_READER IDENTIFIED BY "' || :2 || '"';
+                END IF;
+            END;
+            """,
+            [app_pwd, reader_password],
+        )
+    conn.commit()
+
+
+def _recreate_table(conn: oracledb.Connection, table_name: str, ddl: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            DECLARE
+                v_cnt NUMBER;
+            BEGIN
+                SELECT COUNT(*) INTO v_cnt
+                FROM all_tables
+                WHERE owner = 'E2E_APP' AND table_name = :1;
+                IF v_cnt > 0 THEN
+                    EXECUTE IMMEDIATE 'DROP TABLE E2E_APP.' || :1 || ' PURGE';
+                END IF;
+            END;
+            """,
+            [table_name],
+        )
+        cur.execute(ddl)
+        cur.execute(f"GRANT SELECT ON E2E_APP.{table_name} TO E2E_READER")
+
+
+def _seed_tables(dsn: str, system_password: str, reader_password: str) -> None:
+    with oracledb.connect(user="SYSTEM", password=system_password, dsn=dsn) as conn:
+        _ensure_users(conn, reader_password)
+        _recreate_table(
+            conn,
+            "ORDERS",
+            """
+            CREATE TABLE E2E_APP.ORDERS (
+                ID NUMBER(18, 0),
+                AMOUNT NUMBER(12, 2) NOT NULL,
+                QTY INTEGER NOT NULL,
+                CREATED_AT DATE NOT NULL,
+                UPDATED_TS TIMESTAMP(6) NOT NULL,
+                STATUS VARCHAR2(32) NOT NULL
+            )
+            """,
+        )
+        _recreate_table(
+            conn,
+            "ITEMS",
+            """
+            CREATE TABLE E2E_APP.ITEMS (
+                ITEM_ID NUMBER(10, 0) NOT NULL,
+                NAME NVARCHAR2(64) NOT NULL
+            )
+            """,
+        )
+        _recreate_table(
+            conn,
+            "EMPTY_TBL",
+            "CREATE TABLE E2E_APP.EMPTY_TBL (ID NUMBER(10, 0) NOT NULL, NOTE VARCHAR2(20))",
+        )
+        _recreate_table(
+            conn,
+            "BAD_CLOB",
+            "CREATE TABLE E2E_APP.BAD_CLOB (ID NUMBER(10, 0) NOT NULL, PAYLOAD CLOB)",
+        )
+        with conn.cursor() as cur:
+            cur.setinputsizes(
+                None, None, None, oracledb.DB_TYPE_DATE, oracledb.DB_TYPE_TIMESTAMP, None
+            )
+            cur.executemany(
+                "INSERT INTO E2E_APP.ORDERS VALUES (:1, :2, :3, :4, :5, :6)",
+                [
+                    (
+                        1,
+                        Decimal("10.50"),
+                        2,
+                        datetime(2026, 1, 1, 8, 30, 0),
+                        datetime(2026, 1, 1, 8, 30, 0, 123456),
+                        "NEW",
+                    ),
+                    (
+                        5,
+                        Decimal("25.00"),
+                        1,
+                        datetime(2026, 1, 2, 12, 0, 0),
+                        datetime(2026, 1, 2, 12, 0, 0, 654321),
+                        "PAID",
+                    ),
+                    (
+                        15,
+                        Decimal("99.95"),
+                        4,
+                        datetime(2026, 1, 3, 18, 45, 30),
+                        datetime(2026, 1, 3, 18, 45, 30, 100000),
+                        "SHIPPED",
+                    ),
+                    (
+                        None,
+                        Decimal("0.00"),
+                        0,
+                        datetime(2026, 1, 4, 0, 0, 0),
+                        datetime(2026, 1, 4, 0, 0, 0, 0),
+                        "ORPHAN",
+                    ),
+                ],
+            )
+            cur.executemany(
+                "INSERT INTO E2E_APP.ITEMS VALUES (:1, :2)",
+                [(101, "Alpha"), (102, "日本語アイテム")],
+            )
+        conn.commit()
+
+
+@pytest.fixture(scope="session")
+def oracle_e2e_env() -> Iterator[OracleE2EEnv]:
+    """Provide a live disposable Oracle Free database for E2E tests."""
+    existing_dsn = os.environ.get("E2E_ORACLE_DSN")
+    reader_password = f"E2eRead_{secrets.token_hex(8)}!"
+    if existing_dsn:
+        sys_pwd = os.environ["E2E_ORACLE_PASSWORD"]
+        _wait_for_oracle(existing_dsn, sys_pwd)
+        _seed_tables(existing_dsn, sys_pwd, reader_password)
+        yield OracleE2EEnv(
+            dsn=existing_dsn,
+            reader_user="E2E_READER",
+            reader_password=reader_password,
+        )
+        return
+
+    docker_bin = _docker_executable()
+    sys_pwd = os.environ.get("E2E_ORACLE_PASSWORD", f"E2eSys_{secrets.token_hex(8)}!")
+    project_name = f"oracle2parquet-e2e-{os.getpid()}"
+    compose_env = {**os.environ, "E2E_ORACLE_PASSWORD": sys_pwd}
+    _run_compose(docker_bin, project_name, ["up", "-d", "--wait"], compose_env)
+    try:
+        _wait_for_oracle(DEFAULT_DSN, sys_pwd)
+        _seed_tables(DEFAULT_DSN, sys_pwd, reader_password)
+        yield OracleE2EEnv(
+            dsn=DEFAULT_DSN,
+            reader_user="E2E_READER",
+            reader_password=reader_password,
+        )
+    finally:
+        _run_compose(docker_bin, project_name, ["down", "-v"], compose_env)

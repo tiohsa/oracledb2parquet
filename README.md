@@ -1,11 +1,297 @@
 # oracle2parquet
 
-Oracle Database 19c から Apache Parquet 形式へデータを一括抽出する汎用 CLI ツール（RHEL 8 / Python 3.11+）。
+**Oracle Database 19c から Snowflake 互換の Apache Parquet 形式へデータを一括抽出する汎用 CLI ツール**
 
-詳細は [docs/SPEC.md](docs/SPEC.md) および [AGENTS.md](AGENTS.md) を参照してください。
+![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![Architecture](https://img.shields.io/badge/architecture-Clean%20Architecture-brightgreen)
+![Type%20Check](https://img.shields.io/badge/mypy-strict-blue)
+![Linter](https://img.shields.io/badge/ruff-enabled-orange)
 
-## Verification
+[概要](#-概要) · [インストール](#-インストール) · [設定方法](#️-設定方法) · [実行方法](#️-実行方法) · [テスト方法](#-テスト方法品質検証) · [ドキュメント](#-ドキュメント)
+
+---
+
+## 📖 概要
+
+`oracle2parquet` は、RHEL 8 などの閉域網・限られたリソース環境（4 CPU / 16GB RAM / 500GB ローカルディスク想定）において、商用ライセンスや Oracle Instant Client を使用せず OSS のみで Oracle Database 19c からデータを抽出し、Snowflake `COPY INTO` 互換の Apache Parquet（ZSTD 圧縮）ファイル群として出力する CLI ツールです。
+
+### ✨ 主な特徴
+
+- **ドライバ不要の DB 接続**: `python-oracledb`（Thin モード）と `pyarrow` を採用し、Oracle Instant Client なしで動作します。
+- **柔軟な抽出モード**: 小〜中規模向けの全件抽出（`full`）と、大規模テーブル向けの固定幅レンジ分割＋`IS NULL` 専用チャンク抽出（`chunked`）に対応します。
+- **耐障害性と Resume**: SQLite（WAL モード）によるチャンク進捗永続化・設定ハッシュガード・`SIGTERM`/`SIGINT` グレースフル停止・`SIGKILL`/OOM 後の自動クラッシュリカバリを備えています。
+- **アトミック出力とディスク保護**: `.staging/<チャンクID>/` での `*.parquet.tmp` 書き出しと完了後アトミック移動に加え、ディスク空き容量ガード（閾値未満で安全停止）を搭載しています。
+- **決定論的な型マッピングと検証**: `ALL_TAB_COLUMNS` による事前型チェック（未対応型の拒否）、Parquet フッター件数照合、前後 `MIN`/`MAX` 比較、マニフェスト JSON 出力を行います。
+
+---
+
+## 🚀 インストール
+
+### 前提条件
+
+- **Python**: 3.11 以上
+- **パッケージマネージャ**: [uv](https://docs.astral.sh/uv/)（推奨）
+- **対象 DB**: Oracle Database 19c（`python-oracledb` Thin モードで接続可能であること）
+
+### セットアップ
+
+```bash
+git clone <repository-url>
+cd oracle2parquet
+
+# 本番・実行用の依存関係のみインストール
+uv sync --no-dev
+
+# 開発・テスト用ツール（pytest, ruff, mypy, import-linter）を含めてインストール
+uv sync
+```
+
+インストール後、以下のコマンドで動作確認できます。
+
+```bash
+uv run oracle2parquet --version
+```
+
+---
+
+## ⚙️ 設定方法
+
+`oracle2parquet` は **接続認証情報（環境変数）** と **抽出設定（TOML ファイル）** を分離して管理します。
+
+### 1. 接続認証情報（環境変数）
+
+セキュリティ要件により、DB 認証情報は TOML ファイルや CLI 引数には記載できません（TOML 内に機密キーが含まれている場合は起動時にエラーになります）。以下の環境変数を設定してください。
+
+| 環境変数 | 必須 | 説明 |
+| :--- | :---: | :--- |
+| `ORACLE_USER` | ✅ | 抽出用の読み取り専用 Oracle ユーザー名 |
+| `ORACLE_PASSWORD` | ✅ | Oracle ユーザーのパスワード |
+| `ORACLE_DSN` | ✅ | 接続先 DSN（例: `dbhost.example.com:1521/ORCLPDB1`） |
+
+#### 認証ファイル例（`credentials.env`）
+
+運用環境では権限 `600` のファイルに保存し、シェルや `systemd`（`EnvironmentFile=`）から読み込みます。
+
+```bash
+# /etc/oracle2parquet/credentials.env (chmod 600)
+ORACLE_USER=extract_ro
+ORACLE_PASSWORD=change_me
+ORACLE_DSN=192.0.2.10:1521/ORCLPDB1
+```
+
+```bash
+set -a
+source /etc/oracle2parquet/credentials.env
+set +a
+```
+
+### 2. 設定ファイル（TOML）
+
+デフォルトの設定ファイルパスは `/etc/oracle2parquet/config.toml` です（`--config` オプションで任意パスを指定可能）。
+
+#### 設定ファイル例（`config.toml`）
+
+```toml
+[global]
+output_dir = "/var/lib/oracle2parquet/output"
+state_db_path = "/var/lib/oracle2parquet/state.db"
+parallelism = 1
+fetch_size = 10000
+batch_rows = 100000
+max_batch_bytes = 67108864          # 64 MiB
+max_part_bytes = 209715200          # 200 MiB
+max_part_rows = 1000000
+disk_free_threshold_bytes = 53687091200  # 50 GiB
+max_chunks = 10000
+max_retries = 3
+retry_backoff_seconds = 5.0
+log_level = "INFO"
+# log_file = "/var/log/oracle2parquet/extract.log"
+
+[[tables]]
+owner = "APP"
+table_name = "M_CUSTOMERS"
+enabled = true
+mode = "full"
+verify_count = true
+
+[[tables]]
+owner = "APP"
+table_name = "T_ORDERS"
+enabled = true
+mode = "chunked"
+split_key = "CREATED_AT"
+split_key_type = "datetime"
+chunk_width = "1d"                  # 例: "1d", "6h", "30m", "60s" または秒数整数
+include_null_chunk = true
+fetch_size = 5000
+batch_rows = 50000
+```
+
+#### `[global]` セクション項目一覧
+
+| キー | デフォルト値 | 説明 |
+| :--- | :--- | :--- |
+| `output_dir` | `/var/lib/oracle2parquet/output` | Parquet ファイルおよびマニフェストの出力ルート |
+| `state_db_path` | `/var/lib/oracle2parquet/state.db` | 進捗管理用 SQLite DB のパス（ローカルディスク推奨） |
+| `parallelism` | `1` | レンジチャンク並列実行数（`1`〜`4`） |
+| `fetch_size` | `10000` | Oracle カーソルのフェッチ行数 |
+| `batch_rows` | `100000` | Arrow バッチあたりの最大行数 |
+| `max_batch_bytes` | `67108864` (64 MiB) | Arrow バッチあたりの最大バイト数 |
+| `max_part_bytes` | `209715200` (200 MiB) | Parquet パートファイルのローテーションサイズ上限 |
+| `max_part_rows` | `1000000` | Parquet パートファイルあたりの最大行数 |
+| `disk_free_threshold_bytes` | `53687091200` (50 GiB) | ディスク空き容量ガードの閾値（バイト） |
+| `max_chunks` | `10000` | 1 テーブルあたりの最大許容チャンク数 |
+| `max_retries` | `3` | 一時的 DB/ネットワークエラー時のリトライ回数 |
+| `retry_backoff_seconds` | `5.0` | リトライ間隔の基本秒数 |
+| `log_level` | `"INFO"` | ログレベル（`DEBUG` / `INFO` / `WARN` / `ERROR`） |
+| `log_file` | なし（標準出力のみ） | ログ出力先ファイルパス（任意） |
+
+#### `[[tables]]` セクション項目一覧
+
+| キー | 必須 | デフォルト値 | 説明 |
+| :--- | :---: | :--- | :--- |
+| `owner` | ✅ | — | Oracle スキーマ名 |
+| `table_name` | ✅ | — | Oracle テーブル名 |
+| `enabled` | — | `true` | `--table` 未指定時の抽出対象フラグ |
+| `mode` | — | `"full"` | 抽出モード（`"full"` または `"chunked"`） |
+| `split_key` | 条件付 | なし | `mode = "chunked"` 時の分割キー列名 |
+| `split_key_type` | 条件付 | なし | 分割キー型（`"int"` または `"datetime"`） |
+| `chunk_width` | 条件付 | なし | チャンク幅（`int` の場合は整数、`datetime` の場合は `"1d"`, `"6h"`, `"30m"` 等の期間文字列または整数秒） |
+| `include_null_chunk` | — | `false` | `split_key IS NULL` 専用チャンクを生成するか |
+| `verify_count` | — | `false` | テーブル完了時に `SELECT COUNT(*)` 突合を行うか |
+| `fetch_size` | — | `[global]` 継承 | テーブル単位のフェッチ行数上書き |
+| `batch_rows` | — | `[global]` 継承 | テーブル単位の Arrow バッチ行数上書き |
+
+---
+
+## ▶️ 実行方法
+
+CLI は `oracle2parquet` コマンド、または `python -m oracle2parquet.adapters.inbound.cli` として実行できます。
+
+### 1. 事前検証（`--validate`）
+
+実データを抽出せずに、TOML 構文、DB 接続、許可データ型チェック、SQL 識別子検証、チャンク計画（`max_chunks` 上限含む）、ディスク空き容量を検査します。本番抽出前に必ず実行してください。
+
+```bash
+uv run oracle2parquet --config /etc/oracle2parquet/config.toml --validate
+```
+
+### 2. データ抽出の実行・再開（Resume）
+
+設定ファイルで `enabled = true` のテーブルをすべて抽出します。中断後に同じコマンドを再実行すると、SQLite に記録された完了済みチャンク（`completed`）をスキップして未完了チャンクから再開します。
+
+```bash
+# 有効な全テーブルを抽出
+uv run oracle2parquet --config /etc/oracle2parquet/config.toml
+
+# 特定テーブルのみ抽出（複数回指定またはカンマ区切りが可能）
+uv run oracle2parquet --config config.toml --table APP.M_CUSTOMERS --table APP.T_ORDERS
+uv run oracle2parquet --config config.toml --table APP.M_CUSTOMERS,APP.T_ORDERS
+
+# 全件 COUNT(*) 突合を有効化し、DEBUG ログで実行
+uv run oracle2parquet --config config.toml --table APP.M_CUSTOMERS --verify-count --log-level DEBUG
+```
+
+### 3. テーブル状態のリセット（`--reset-table`）
+
+設定変更や再抽出が必要な場合、指定テーブルの SQLite 状態・出力ディレクトリ・`.staging/`・マニフェスト JSON のみを削除して初期化します（他テーブルには影響しません）。
+
+```bash
+uv run oracle2parquet --config /etc/oracle2parquet/config.toml --reset-table APP.T_ORDERS
+```
+
+### CLI オプション一覧
+
+| オプション | 説明 |
+| :--- | :--- |
+| `--config <PATH>` | TOML 設定ファイルパス（デフォルト: `/etc/oracle2parquet/config.toml`） |
+| `--table <OWNER.TABLE>` | 抽出対象テーブルを指定（複数回指定・カンマ区切り可） |
+| `--validate` | 事前検証のみ実行し、抽出は行わない |
+| `--reset-table <OWNER.TABLE>` | 指定テーブルの状態・出力ファイル・マニフェストをリセット |
+| `--verify-count` | Oracle 側 `SELECT COUNT(*)` による件数突合を有効化 |
+| `--log-level {DEBUG,INFO,WARN,ERROR}` | 設定ファイルの `log_level` を上書き |
+| `--version` | バージョン情報を表示して終了 |
+
+### 出力ディレクトリ構成
+
+```text
+<output_dir>/
+├── _manifests/
+│   └── tables/
+│       └── <OWNER>_<TABLE_NAME>.json   # 抽出結果・件数・検証結果マニフェスト
+└── <OWNER>.<TABLE_NAME>/
+    ├── <OWNER>_<TABLE_NAME>_full_part000001.parquet
+    ├── <OWNER>_<TABLE_NAME>_c000001_part000001.parquet
+    ├── <OWNER>_<TABLE_NAME>_null_part000001.parquet
+    └── .staging/                        # 実行中チャンクの一時出力先（完了時に削除）
+```
+
+### 終了コード
+
+| コード | 意味 |
+| :---: | :--- |
+| `0` | 指定対象テーブルがすべて正常完了 |
+| `1` | CLI 引数エラー、設定不備、型/スキーマ検証エラー、設定ハッシュ不一致、変換エラー等の異常終了 |
+| `2` | `SIGTERM` / `SIGINT` によるグレースフル停止 |
+| `3` | 出力先ディスク空き容量不足（ディスク空き容量ガード発動）による安全停止 |
+
+---
+
+## 🧪 テスト方法・品質検証
+
+### 単一コマンドによる全体検証（推奨ゲート）
+
+リポジトリの品質・アーキテクチャ境界・テスト・CLI スモークテストを一括で実行します。
 
 ```bash
 uv run python verification/verify_cli.py
 ```
+
+このコマンドは以下の 6 つのゲートを順番に実行し、結果を JSON 形式で出力します（失敗時に即座に停止したい場合は `VERIFY_FAIL_FAST=1` を指定してください）。
+
+1. **Ruff (`ruff check`)**: コードスタイル、バグパターン、テストアンチパターン（`PT`）、禁止 API（`unittest.mock.patch` や直接の `time.sleep`）の検査
+2. **Mypy (`mypy --strict`)**: `src`, `tests`, `verification` の厳格な型チェック
+3. **Import Linter (`lint-imports`)**: Clean Architecture の依存方向および Feature 間 `internal` パッケージ隔離の検査
+4. **AST ガードレール (`verification/check_guardrails.py`)**: 禁止抑制コメント（`# type: ignore`, `# noqa` 等）の検査
+5. **Pytest (`pytest`)**: 全単体・結合テストスイートの実行
+6. **CLI スモークテスト**: `oracle2parquet --version` の起動確認
+
+### 個別テスト・チェックの実行
+
+```bash
+# 全テストを実行
+uv run pytest
+
+# レイヤーや機能単位でテストを実行
+uv run pytest tests/domain/
+uv run pytest tests/application/test_extraction.py
+
+# 静的解析・アーキテクチャチェックを個別に実行
+uv run ruff check src tests verification
+uv run mypy src tests verification
+uv run lint-imports
+uv run python verification/check_guardrails.py
+```
+
+---
+
+## 📁 アーキテクチャとディレクトリ構成
+
+Clean Architecture（`infrastructure -> adapters -> application -> domain`）を採用しています。
+
+```text
+src/oracle2parquet/
+├── domain/           # エンティティ、値オブジェクト、ドメインエラー、Port 定義（外部依存なし）
+├── application/      # ユースケース（planning, extraction, manifest）
+├── adapters/
+│   ├── inbound/      # CLI エントリーポイント
+│   └── outbound/     # Oracle Thin / PyArrow / SQLite / TOML / DiskMonitor 実装
+├── infrastructure/   # ロギング、シグナル協調停止、バックオフ、umask 制御
+└── contracts/        # マニフェスト等のクロスバウンダリ DTO
+```
+
+## 📚 ドキュメント
+
+- [docs/SPEC.md](docs/SPEC.md) — 要件定義書（スコープ、型マッピング、終了コード、受け入れ基準）
+- [AGENTS.md](AGENTS.md) — 開発・AI エージェント向け運用ガイドライン

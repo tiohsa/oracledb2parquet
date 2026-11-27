@@ -1,27 +1,422 @@
-"""CLI inbound adapter for oracle2parquet."""
+"""CLI inbound adapter for oracle2parquet (SPEC.md sections 6.1, 6.6, 7.2)."""
+
+from __future__ import annotations
 
 import argparse
+import logging
+import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import NoReturn
+
+from oracle2parquet.adapters.outbound.config_loader import TomlConfigLoader
+from oracle2parquet.adapters.outbound.disk_space_monitor import (
+    PosixDiskSpaceMonitor,
+    compute_required_free_bytes,
+)
+from oracle2parquet.adapters.outbound.in_memory_extraction import FsChunkCleaner
+from oracle2parquet.adapters.outbound.oracle_extractor import OracleThinAdapter
+from oracle2parquet.adapters.outbound.parquet_writer import PyArrowParquetWriter
+from oracle2parquet.adapters.outbound.sqlite_state_repository import SqliteStateRepository
+from oracle2parquet.application.extraction import (
+    ExtractTableDeps,
+    ExtractTableInput,
+    ExtractTableUseCase,
+)
+from oracle2parquet.application.manifest import (
+    VerifyAndPublishManifestInput,
+    VerifyAndPublishManifestUseCase,
+    append_ready_chunk_files,
+)
+from oracle2parquet.application.planning import PlanTableInput, PlanTableUseCase
+from oracle2parquet.domain.config import AppConfig, TableConfig
+from oracle2parquet.domain.errors import (
+    ConfigHashMismatchError,
+    ConfigurationError,
+    DiskSpaceExhaustedError,
+    ExtractionAbortedError,
+)
+from oracle2parquet.domain.ports import (
+    BackoffPort,
+    ChunkReaderPort,
+    ConfigLoaderPort,
+    DiskSpaceMonitorPort,
+    MinMaxProviderPort,
+    ParquetWriterPort,
+    SchemaCatalogPort,
+)
+from oracle2parquet.domain.schema import TableIdentifier
+from oracle2parquet.infrastructure.backoff import SleepBackoff
+from oracle2parquet.infrastructure.fs import apply_secure_umask
+from oracle2parquet.infrastructure.logging import configure_logging
+from oracle2parquet.infrastructure.signals import StopCoordinator
 
 EXIT_OK = 0
 EXIT_ERROR = 1
+EXIT_SIGNAL = 2
+EXIT_DISK_FULL = 3
+
+DEFAULT_CONFIG_PATH = Path("/etc/oracle2parquet/config.toml")
+
+
+class _SpecArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser returning EXIT_ERROR (1) on syntax errors instead of 2."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_ERROR, f"{self.prog}: error: {message}\n")
+
+
+@dataclass(frozen=True, slots=True)
+class CliRuntime:
+    """Optional injected runtime dependencies for testing and embedding."""
+
+    config_loader: ConfigLoaderPort | None = None
+    schema_catalog: SchemaCatalogPort | None = None
+    min_max_provider: MinMaxProviderPort | None = None
+    chunk_reader: ChunkReaderPort | None = None
+    disk_monitor: DiskSpaceMonitorPort | None = None
+    parquet_writer: ParquetWriterPort | None = None
+    backoff: BackoffPort | None = None
+    stop_coordinator: StopCoordinator | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedPorts:
+    schema_catalog: SchemaCatalogPort
+    min_max_provider: MinMaxProviderPort
+    chunk_reader: ChunkReaderPort
+    disk_monitor: DiskSpaceMonitorPort
+    parquet_writer: ParquetWriterPort
+    backoff: BackoffPort
+    stop_coordinator: StopCoordinator
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level CLI argument parser."""
-    parser = argparse.ArgumentParser(
+    """Build the top-level CLI argument parser per SPEC.md section 6.1."""
+    parser = _SpecArgumentParser(
         prog="oracle2parquet",
         description="Extract Oracle 19c tables into Snowflake-ready Apache Parquet files.",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG_PATH,
+        help="Path to TOML configuration file (default: /etc/oracle2parquet/config.toml)",
+    )
+    parser.add_argument(
+        "--table",
+        action="append",
+        default=[],
+        help="Target table OWNER.TABLE (repeatable or comma-separated)",
+    )
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        help="Validate configuration, schema allowlist, chunk plan, and disk space only",
+    )
+    parser.add_argument(
+        "--reset-table",
+        type=str,
+        default=None,
+        help="Reset SQLite state, output directory, staging, and manifest for OWNER.TABLE",
+    )
+    parser.add_argument(
+        "--verify-count",
+        action="store_true",
+        help="Run optional SELECT COUNT(*) verification against Oracle",
+    )
+    parser.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARN", "ERROR"),
+        default=None,
+        help="Override configured log level",
     )
     parser.add_argument("--version", action="version", version="oracle2parquet 0.1.0")
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run CLI entrypoint and return SPEC.md-compliant exit code."""
-    parser = build_parser()
-    parser.parse_args(argv)
+def parse_table_selectors(raw_tables: Sequence[str]) -> tuple[TableIdentifier, ...]:
+    """Parse repeatable and/or comma-separated --table OWNER.TABLE arguments."""
+    parsed: list[TableIdentifier] = []
+    seen: set[TableIdentifier] = set()
+    for item in raw_tables:
+        for token in item.split(","):
+            stripped = token.strip()
+            if not stripped:
+                continue
+            ident = TableIdentifier.parse(stripped)
+            if ident not in seen:
+                seen.add(ident)
+                parsed.append(ident)
+    return tuple(parsed)
+
+
+def select_target_tables(
+    app_config: AppConfig, raw_tables: Sequence[str]
+) -> tuple[TableConfig, ...]:
+    """Select target tables from --table overrides or enabled config entries."""
+    if not raw_tables:
+        selected = tuple(t for t in app_config.tables if t.enabled)
+        if not selected:
+            raise ConfigurationError("no enabled tables found in configuration")
+        return selected
+
+    requested = parse_table_selectors(raw_tables)
+    if not requested:
+        raise ConfigurationError("--table argument did not specify any table identifiers")
+    by_id = {t.identifier: t for t in app_config.tables}
+    selected_list: list[TableConfig] = []
+    for ident in requested:
+        table_cfg = by_id.get(ident)
+        if table_cfg is None:
+            raise ConfigurationError(f"table {ident.qualified_name!r} is not defined in config")
+        selected_list.append(table_cfg)
+    return tuple(selected_list)
+
+
+def map_exception_to_exit_code(exc: BaseException) -> int:
+    """Map runtime exceptions to SPEC.md section 6.6 exit codes (1/2/3)."""
+    if isinstance(exc, DiskSpaceExhaustedError):
+        return EXIT_DISK_FULL
+    if isinstance(exc, (ExtractionAbortedError, KeyboardInterrupt)):
+        return EXIT_SIGNAL
+    return EXIT_ERROR
+
+
+def _resolve_ports(
+    app_config: AppConfig,
+    runtime: CliRuntime,
+    config_loader: ConfigLoaderPort,
+    secrets: list[str],
+) -> _ResolvedPorts:
+    stop_coordinator = runtime.stop_coordinator or StopCoordinator()
+    disk_monitor = runtime.disk_monitor or PosixDiskSpaceMonitor()
+    required_free = compute_required_free_bytes(
+        app_config.disk_free_threshold_bytes,
+        app_config.parallelism,
+        app_config.max_part_bytes,
+    )
+    parquet_writer = runtime.parquet_writer or PyArrowParquetWriter(
+        disk_monitor=disk_monitor,
+        required_free_bytes=required_free,
+    )
+    backoff = runtime.backoff or SleepBackoff(stop_coordinator.stop_event)
+
+    needs_oracle = (
+        runtime.schema_catalog is None
+        or runtime.min_max_provider is None
+        or runtime.chunk_reader is None
+    )
+    oracle_adapter: OracleThinAdapter | None = None
+    if needs_oracle:
+        creds = config_loader.load_credentials()
+        secrets.append(creds.password)
+        split_keys = {t.identifier: t.split_key for t in app_config.tables if t.split_key}
+        oracle_adapter = OracleThinAdapter(
+            credentials=creds,
+            split_keys=split_keys,
+            stop_coordinator=stop_coordinator,
+        )
+
+    schema_catalog = runtime.schema_catalog or oracle_adapter
+    min_max_provider = runtime.min_max_provider or oracle_adapter
+    chunk_reader = runtime.chunk_reader or oracle_adapter
+    if schema_catalog is None or min_max_provider is None or chunk_reader is None:
+        raise ConfigurationError("failed to initialize Oracle outbound ports")
+
+    return _ResolvedPorts(
+        schema_catalog=schema_catalog,
+        min_max_provider=min_max_provider,
+        chunk_reader=chunk_reader,
+        disk_monitor=disk_monitor,
+        parquet_writer=parquet_writer,
+        backoff=backoff,
+        stop_coordinator=stop_coordinator,
+    )
+
+
+def _run_validate(
+    app_config: AppConfig,
+    tables: tuple[TableConfig, ...],
+    ports: _ResolvedPorts,
+    logger: logging.Logger,
+) -> int:
+    required_free = compute_required_free_bytes(
+        app_config.disk_free_threshold_bytes,
+        app_config.parallelism,
+        app_config.max_part_bytes,
+    )
+    ports.disk_monitor.ensure_free_space(app_config.output_dir, required_free)
+    planner = PlanTableUseCase(ports.schema_catalog, ports.min_max_provider)
+
+    with SqliteStateRepository(app_config.state_db_path) as repo:
+        for table_cfg in tables:
+            planned = planner.execute(
+                PlanTableInput(table=table_cfg, max_chunks=app_config.max_chunks)
+            )
+            existing = repo.get_table_run(table_cfg.identifier)
+            if existing is not None and existing.config_hash != planned.chunk_plan.config_hash:
+                raise ConfigHashMismatchError(
+                    f"config hash mismatch for {table_cfg.full_name}: "
+                    f"persisted={existing.config_hash}, current={planned.chunk_plan.config_hash}"
+                )
+            if planned.chunk_plan.null_chunk is not None:
+                logger.info(
+                    "table %s includes IS NULL chunk (will run in separate serial phase)",
+                    table_cfg.full_name,
+                )
+            logger.info(
+                "validated table %s: %d chunk(s)",
+                table_cfg.full_name,
+                len(planned.chunk_plan.chunks),
+            )
     return EXIT_OK
+
+
+def _run_extract(
+    app_config: AppConfig,
+    tables: tuple[TableConfig, ...],
+    ports: _ResolvedPorts,
+    verify_count: bool,
+    logger: logging.Logger,
+) -> int:
+    required_free = compute_required_free_bytes(
+        app_config.disk_free_threshold_bytes,
+        app_config.parallelism,
+        app_config.max_part_bytes,
+    )
+    ports.disk_monitor.ensure_free_space(app_config.output_dir, required_free)
+    planner = PlanTableUseCase(ports.schema_catalog, ports.min_max_provider)
+    restore_signals = ports.stop_coordinator.install_signal_handlers()
+    try:
+        with SqliteStateRepository(app_config.state_db_path) as repo:
+            extract_use_case = ExtractTableUseCase(
+                ExtractTableDeps(
+                    state_repo=repo,
+                    chunk_reader=ports.chunk_reader,
+                    parquet_writer=ports.parquet_writer,
+                    disk_monitor=ports.disk_monitor,
+                    backoff=ports.backoff,
+                    stop_controller=ports.stop_coordinator,
+                    chunk_cleaner=FsChunkCleaner(),
+                )
+            )
+            manifest_use_case = VerifyAndPublishManifestUseCase(
+                state_repository=repo,
+                min_max_provider=ports.min_max_provider,
+                chunk_reader=ports.chunk_reader,
+            )
+            for table_cfg in tables:
+                planned = planner.execute(
+                    PlanTableInput(table=table_cfg, max_chunks=app_config.max_chunks)
+                )
+                prior_completed = {
+                    c.chunk.chunk_id
+                    for c in repo.list_chunks(table_cfg.identifier)
+                    if c.status == "completed"
+                }
+                extract_out = extract_use_case.execute(
+                    ExtractTableInput(
+                        table=table_cfg,
+                        columns=planned.columns,
+                        arrow_schema=planned.arrow_schema,
+                        chunk_plan=planned.chunk_plan,
+                        output_dir=app_config.output_dir,
+                        parallelism=app_config.parallelism,
+                        fetch_size=app_config.effective_fetch_size(table_cfg),
+                        batch_rows=app_config.effective_batch_rows(table_cfg),
+                        max_part_rows=app_config.max_part_rows,
+                        max_part_bytes=app_config.max_part_bytes,
+                        disk_free_threshold_bytes=app_config.disk_free_threshold_bytes,
+                        max_retries=app_config.max_retries,
+                        retry_backoff_seconds=app_config.retry_backoff_seconds,
+                    )
+                )
+                for chunk_state in repo.list_chunks(table_cfg.identifier):
+                    if chunk_state.chunk.chunk_id not in prior_completed and chunk_state.files:
+                        append_ready_chunk_files(
+                            app_config.output_dir,
+                            table_cfg.identifier,
+                            chunk_state.chunk.chunk_id,
+                            chunk_state.files,
+                        )
+                manifest_out = manifest_use_case.execute(
+                    VerifyAndPublishManifestInput(
+                        table=table_cfg,
+                        output_dir=app_config.output_dir,
+                        verify_count=verify_count,
+                    )
+                )
+                logger.info(
+                    "completed table %s: rows=%d skipped=%d manifest=%s",
+                    table_cfg.full_name,
+                    extract_out.total_rows,
+                    extract_out.skipped_chunks,
+                    manifest_out.manifest_path,
+                )
+    finally:
+        restore_signals()
+    return EXIT_OK
+
+
+def _execute_cli(
+    args: argparse.Namespace,
+    runtime: CliRuntime,
+    config_loader: ConfigLoaderPort,
+    active_logger: list[logging.Logger],
+) -> int:
+    app_config = config_loader.load_app_config(args.config)
+    log_level = args.log_level or app_config.log_level
+    secrets: list[str] = []
+    active_logger[0] = configure_logging(
+        level=log_level, log_file=app_config.log_file, secrets=secrets
+    )
+
+    if args.reset_table is not None:
+        target = TableIdentifier.parse(args.reset_table)
+        with SqliteStateRepository(app_config.state_db_path) as repo:
+            repo.reset_table(target, app_config.output_dir)
+        active_logger[0].info("reset table %s completed", target.qualified_name)
+        return EXIT_OK
+
+    tables = select_target_tables(app_config, args.table)
+    ports = _resolve_ports(app_config, runtime, config_loader, secrets)
+    if secrets:
+        active_logger[0] = configure_logging(
+            level=log_level, log_file=app_config.log_file, secrets=secrets
+        )
+    if args.validate:
+        return _run_validate(app_config, tables, ports, active_logger[0])
+    return _run_extract(app_config, tables, ports, args.verify_count, active_logger[0])
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    runtime: CliRuntime | None = None,
+) -> int:
+    """Run CLI entrypoint and return SPEC.md-compliant exit code (0/1/2/3)."""
+    apply_secure_umask()
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code in (0, None):
+            raise
+        return EXIT_ERROR
+
+    effective_runtime = runtime or CliRuntime()
+    config_loader = effective_runtime.config_loader or TomlConfigLoader()
+    active_logger = [configure_logging(level=args.log_level or "INFO")]
+    try:
+        return _execute_cli(args, effective_runtime, config_loader, active_logger)
+    except BaseException as exc:
+        if isinstance(exc, SystemExit):
+            raise
+        code = map_exception_to_exit_code(exc)
+        active_logger[0].error("execution failed (exit=%d): %s", code, exc)
+        return code
 
 
 if __name__ == "__main__":

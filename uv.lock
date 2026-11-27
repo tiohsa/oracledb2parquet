@@ -590,12 +590,8 @@ wheels = [
 name = "oracle2parquet"
 version = "0.1.0"
 source = { editable = "." }
-
-[package.optional-dependencies]
-oracle = [
+dependencies = [
     { name = "oracledb" },
-]
-parquet = [
     { name = "pyarrow" },
 ]
 
@@ -609,10 +605,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "oracledb", marker = "extra == 'oracle'", specifier = ">=2.0.0" },
-    { name = "pyarrow", marker = "extra == 'parquet'", specifier = ">=15.0.0" },
+    { name = "oracledb", specifier = ">=2.0.0" },
+    { name = "pyarrow", specifier = ">=15.0.0" },
 ]
-provides-extras = ["oracle", "parquet"]
 
 [package.metadata.requires-dev]
 dev = [
