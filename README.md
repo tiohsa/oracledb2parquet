@@ -280,6 +280,24 @@ uv run lint-imports
 uv run python verification/check_guardrails.py
 ```
 
+### 手動テスト用データセットの投入と実行
+
+リポジトリ同梱の [config.toml](config.toml) に対応した手動テスト用データ（`APP.M_CUSTOMERS`: 100 件、`APP.T_ORDERS`: 510 件 / うち `CREATED_AT IS NULL` 10 件）を Oracle DB へ投入して動作確認できます。
+
+```bash
+# 1. 接続環境変数を読み込み、テストデータを投入
+source credentials.env
+uv run python scripts/seed_manual_test.py
+
+# 2. 事前検証と抽出の実行
+uv run oracle2parquet --config config.toml --validate
+uv run oracle2parquet --config config.toml
+
+# 3. 出力と状態をリセットして再テストする場合
+rm -rf target/output target/state.db*
+uv run python scripts/seed_manual_test.py
+```
+
 ---
 
 ## 📁 アーキテクチャとディレクトリ構成
