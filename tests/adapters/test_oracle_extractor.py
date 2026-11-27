@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import threading
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -11,6 +10,7 @@ import pytest
 
 from oracle2parquet.adapters.outbound.oracle_extractor import (
     INT64_MAX,
+    INT64_MIN,
     OracleThinAdapter,
     build_chunk_query,
     classify_oracle_error,
@@ -28,7 +28,10 @@ from oracle2parquet.domain.schema import ArrowColumnType, ColumnSpec, TableIdent
 from oracle2parquet.infrastructure.signals import StopCoordinator
 
 
-@pytest.mark.parametrize("bad_ident", ["", "   ", 'A"B', "A;DROP TABLE X", "A--comment", "A.B"])
+@pytest.mark.parametrize(
+    "bad_ident",
+    ["", "   ", 'A"B', "A;DROP TABLE X", "A--comment", "A.B", "A\x00B", "A\nB", "A\rB"],
+)
 def test_escape_oracle_identifier_rejects_injection_strings(bad_ident: str) -> None:
     with pytest.raises(InvalidTableNameError, match="SQL identifier"):
         escape_oracle_identifier(bad_ident)
@@ -144,30 +147,30 @@ def test_oracle_adapter_lists_columns_and_streams_converted_batches() -> None:
     assert batches == [[[7, Decimal("12.34")]]]
 
 
-class _HangingConnection:
-    def __init__(self) -> None:
-        self.blocker = threading.Event()
-        self.closed = False
+def test_oracle_adapter_cancels_active_connection_via_stop_coordinator() -> None:
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    coord = StopCoordinator(cancel_timeout_seconds=0.1)
+    cancelled: list[bool] = []
 
-    def cancel(self) -> None:
-        self.blocker.wait(timeout=2.0)
+    class _CancellableConn(_FakeConnection):
+        def cancel(self) -> None:
+            cancelled.append(True)
 
-    def close(self) -> None:
-        self.closed = True
-        self.blocker.set()
+    cur = _FakeCursor([[("ID", "NUMBER", 18, 0, "N")]])
+    conn = _CancellableConn(cur)
 
+    class _TriggeringCursor(_FakeCursor):
+        def fetchall(self) -> list[tuple[object, ...]]:
+            coord.request_stop("signal", "SIGTERM")
+            coord.cancel_active_connections()
+            return super().fetchall()
 
-def test_stop_coordinator_prioritizes_disk_guard_and_force_closes_hanging_cancel() -> None:
-    coord = StopCoordinator(cancel_timeout_seconds=0.02)
-    conn = _HangingConnection()
-    coord.register_connection(conn)
+    conn = _CancellableConn(_TriggeringCursor([[("ID", "NUMBER", 18, 0, "N")]]))
+    adapter = OracleThinAdapter(creds, stop_coordinator=coord, connection_factory=lambda: conn)
 
-    coord.request_stop("signal", "SIGTERM")
-    coord.request_stop("disk_guard", "disk full")
-    coord.cancel_active_connections()
-
-    assert coord.reason == "disk_guard"
-    assert coord.error_message == "disk full"
+    cols = adapter.list_columns(TableIdentifier("APP", "ORDERS"))
+    assert [c.name for c in cols] == ["ID"]
+    assert cancelled == [True]
     assert conn.closed is True
 
 
@@ -219,3 +222,94 @@ def test_oracle_adapter_count_rows_requires_split_key_when_ranged() -> None:
     adapter = OracleThinAdapter(creds)
     with pytest.raises(PermanentOracleError, match="split_key is required"):
         adapter.count_rows(TableIdentifier("APP", "ORDERS"), range_start=1)
+
+
+def test_build_chunk_query_rejects_empty_columns_and_invalid_split_key() -> None:
+    table = TableIdentifier("APP", "ORDERS")
+    cols = (ColumnSpec("ID", "NUMBER", 18, 0),)
+    chunk = ChunkSpec("c000001", "range", 1, 10, is_final=False)
+
+    with pytest.raises(PermanentOracleError, match="no columns provided"):
+        build_chunk_query(table, (), chunk, split_key="ID")
+    with pytest.raises(PermanentOracleError, match="split_key is required"):
+        build_chunk_query(table, cols, chunk, split_key=None)
+    with pytest.raises(PermanentOracleError, match="not in verified columns"):
+        build_chunk_query(table, cols, chunk, split_key="MISSING")
+
+
+@pytest.mark.parametrize(
+    ("value", "col_type", "expected"),
+    [
+        (Decimal(INT64_MIN), ArrowColumnType("int64"), INT64_MIN),
+        (Decimal(INT64_MAX), ArrowColumnType("int64"), INT64_MAX),
+        (Decimal("12.34"), ArrowColumnType("decimal128", 5, 2), Decimal("12.34")),
+        (42, ArrowColumnType("decimal128", 5, 2), Decimal(42)),
+        (date(2026, 1, 1), ArrowColumnType("timestamp_us"), datetime(2026, 1, 1, 0, 0, 0)),
+        (datetime(1, 1, 1), ArrowColumnType("timestamp_us"), datetime(1, 1, 1)),
+        (
+            datetime(9999, 12, 31, 23, 59, 59),
+            ArrowColumnType("timestamp_us"),
+            datetime(9999, 12, 31, 23, 59, 59),
+        ),
+    ],
+)
+def test_convert_cell_value_accepts_valid_boundary_values(
+    value: object, col_type: ArrowColumnType, expected: object
+) -> None:
+    assert convert_cell_value(value, col_type, "COL") == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "col_type", "expected_match"),
+    [
+        (True, ArrowColumnType("decimal128", 5, 2), "float/bool not allowed"),
+        (1.5, ArrowColumnType("decimal128", 5, 2), "float/bool not allowed"),
+        (Decimal("NaN"), ArrowColumnType("decimal128", 5, 2), "non-finite Decimal"),
+        (Decimal("1000.00"), ArrowColumnType("decimal128", 5, 2), r"decimal128\(5, 2\) overflow"),
+        (Decimal("1.234"), ArrowColumnType("decimal128", 5, 2), "decimal128 scale overflow"),
+        (Decimal(INT64_MIN - 1), ArrowColumnType("int64"), "int64 overflow"),
+        ("\ud800", ArrowColumnType("string"), "invalid UTF-8 string value"),
+    ],
+)
+def test_convert_cell_value_rejects_invalid_decimal_int64_and_utf8(
+    value: object, col_type: ArrowColumnType, expected_match: str
+) -> None:
+    with pytest.raises(PermanentOracleError, match=expected_match):
+        convert_cell_value(value, col_type, "COL")
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("ORA-03113: eof"),
+        RuntimeError("ORA-03114: not connected"),
+        RuntimeError("ORA-03135: connection lost"),
+        RuntimeError("ORA-12170: timeout"),
+        RuntimeError("ORA-12514: listener"),
+        RuntimeError("ORA-12541: no listener"),
+        RuntimeError("ORA-01013: user requested cancel"),
+        RuntimeError("DPY-4011: closed"),
+        RuntimeError("DPY-6005: connect failed"),
+        TimeoutError("timed out"),
+        ConnectionError("reset"),
+    ],
+)
+def test_classify_oracle_error_treats_all_transient_codes_as_retryable(exc: Exception) -> None:
+    classified = classify_oracle_error(exc)
+    assert isinstance(classified, TransientOracleError)
+
+
+def test_oracle_adapter_handles_empty_min_max_and_multi_batch_read_chunk() -> None:
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    table = TableIdentifier("APP", "ORDERS")
+    cols = (ColumnSpec("ID", "NUMBER", 18, 0),)
+    c_null = _FakeCursor([[(None, None)]])
+    c_multi = _FakeCursor([[(Decimal("1"),)], [(Decimal("2"),)], []])
+    c_empty = _FakeCursor([[]])
+    conns = [_FakeConnection(c_null), _FakeConnection(c_multi), _FakeConnection(c_empty)]
+    adapter = OracleThinAdapter(creds, connection_factory=lambda: conns.pop(0))
+
+    chunk = ChunkSpec("full", "full", None, None, True)
+    assert adapter.get_min_max(table, "ID") == (None, None)
+    assert list(adapter.read_chunk(table, cols, chunk, 1)) == [[[1]], [[2]]]
+    assert list(adapter.read_chunk(table, cols, chunk, 1)) == []

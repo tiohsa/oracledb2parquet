@@ -18,6 +18,7 @@ from oracle2parquet.adapters.inbound.cli import (
     main,
     map_exception_to_exit_code,
     parse_table_selectors,
+    select_target_tables,
 )
 from oracle2parquet.adapters.outbound.config_loader import TomlConfigLoader
 from oracle2parquet.adapters.outbound.in_memory_extraction import (
@@ -31,6 +32,7 @@ from oracle2parquet.adapters.outbound.in_memory_planning import (
     InMemoryPlanningSchemaCatalog,
 )
 from oracle2parquet.adapters.outbound.parquet_writer import PyArrowParquetWriter
+from oracle2parquet.domain.config import AppConfig, TableConfig
 from oracle2parquet.domain.errors import (
     ConfigHashMismatchError,
     ConfigurationError,
@@ -192,21 +194,36 @@ def test_e2e_reset_table_isolates_target_table(tmp_path: Path) -> None:
     assert items_manifest.exists()
 
 
-def test_e2e_disk_guard_config_hash_and_footer_mismatch_exit_codes(tmp_path: Path) -> None:
-    cfg = _write_config(tmp_path, chunk_width=10)
-    disk_code = main(
-        ["--config", str(cfg)],
-        runtime=_make_runtime(available_bytes=50),
-    )
-    footer_code = main(
-        ["--config", str(cfg)],
-        runtime=_make_runtime(parquet_writer=PyArrowParquetWriter(footer_row_reader=lambda _p: 0)),
-    )
-    assert main(["--config", str(cfg)], runtime=_make_runtime()) == EXIT_OK
-    cfg_changed = _write_config(tmp_path, chunk_width=5)
-    hash_code = main(["--config", str(cfg_changed)], runtime=_make_runtime())
+def test_e2e_disk_guard_returns_exit_disk_full(tmp_path: Path) -> None:
+    log_file = tmp_path / "disk.log"
+    cfg = _write_config(tmp_path, chunk_width=10, log_file=log_file)
+    code = main(["--config", str(cfg)], runtime=_make_runtime(available_bytes=50))
 
-    assert (disk_code, footer_code, hash_code) == (EXIT_DISK_FULL, EXIT_ERROR, EXIT_ERROR)
+    assert code == EXIT_DISK_FULL
+    assert "insufficient free disk space" in log_file.read_text(encoding="utf-8")
+
+
+def test_e2e_footer_mismatch_returns_exit_error(tmp_path: Path) -> None:
+    log_file = tmp_path / "footer.log"
+    cfg = _write_config(tmp_path, chunk_width=10, log_file=log_file)
+    writer = PyArrowParquetWriter(footer_row_reader=lambda _p: 0)
+    code = main(["--config", str(cfg)], runtime=_make_runtime(parquet_writer=writer))
+
+    assert code == EXIT_ERROR
+    assert "footer row count mismatch" in log_file.read_text(encoding="utf-8")
+    assert list((tmp_path / "output" / "APP.ORDERS").glob("*.parquet")) == []
+
+
+def test_e2e_config_hash_mismatch_returns_exit_error(tmp_path: Path) -> None:
+    log_file = tmp_path / "hash.log"
+    cfg = _write_config(tmp_path, chunk_width=10, log_file=log_file)
+    assert main(["--config", str(cfg)], runtime=_make_runtime()) == EXIT_OK
+
+    cfg_changed = _write_config(tmp_path, chunk_width=5, log_file=log_file)
+    code = main(["--config", str(cfg_changed)], runtime=_make_runtime())
+
+    assert code == EXIT_ERROR
+    assert "config hash mismatch" in log_file.read_text(encoding="utf-8")
 
 
 def test_e2e_min_max_drift_records_failed_manifest_and_exits_one(tmp_path: Path) -> None:
@@ -254,14 +271,21 @@ def test_e2e_redacts_password_in_debug_log_file(tmp_path: Path) -> None:
         env={"ORACLE_USER": "scott", "ORACLE_PASSWORD": secret, "ORACLE_DSN": "invalid:1521/orcl"}
     )
 
+    class _SecretLeakingDiskMonitor:
+        def ensure_free_space(self, path: Path, required_bytes: int) -> int:
+            _ = (path, required_bytes)
+            raise DiskSpaceExhaustedError(f"disk full near {secret}")
+
     code = main(
         ["--config", str(cfg), "--validate", "--log-level", "DEBUG"],
-        runtime=CliRuntime(config_loader=loader, disk_monitor=InMemoryDiskSpaceMonitor(0)),
+        runtime=CliRuntime(config_loader=loader, disk_monitor=_SecretLeakingDiskMonitor()),
     )
     log_text = log_file.read_text(encoding="utf-8")
 
     assert code == EXIT_DISK_FULL
+    assert log_text != ""
     assert secret not in log_text
+    assert "[REDACTED]" in log_text
 
 
 def test_config_loader_parses_int_and_one_sided_range(tmp_path: Path) -> None:
@@ -301,22 +325,126 @@ def test_config_loader_parses_datetime_date_and_iso_string_ranges(tmp_path: Path
 
 
 @pytest.mark.parametrize(
-    "table_toml",
+    ("table_toml", "expected_match"),
     [
-        'mode = "chunked"\nsplit_key = "DT"\nsplit_key_type = "datetime"\n'
-        'chunk_width = "1d"\nrange_start = 2026-01-01T00:00:00Z\n',
-        'mode = "chunked"\nsplit_key = "DT"\nsplit_key_type = "datetime"\n'
-        'chunk_width = "1d"\nrange_start = "2026-01-01T00:00:00+09:00"\n',
-        'mode = "chunked"\nsplit_key = "ID"\nsplit_key_type = "int"\n'
-        "chunk_width = 10\nrange_start = true\n",
-        'mode = "full"\nrange_start = 1\n',
+        (
+            'mode = "chunked"\nsplit_key = "DT"\nsplit_key_type = "datetime"\n'
+            'chunk_width = "1d"\nrange_start = 2026-01-01T00:00:00Z\n',
+            "must not include a timezone",
+        ),
+        (
+            'mode = "chunked"\nsplit_key = "DT"\nsplit_key_type = "datetime"\n'
+            'chunk_width = "1d"\nrange_start = "2026-01-01T00:00:00+09:00"\n',
+            "must not include a timezone",
+        ),
+        (
+            'mode = "chunked"\nsplit_key = "ID"\nsplit_key_type = "int"\n'
+            "chunk_width = 10\nrange_start = true\n",
+            "int range_start must be an integer",
+        ),
+        (
+            'mode = "full"\nrange_start = 1\n',
+            "range_start/range_end requires chunked mode",
+        ),
     ],
 )
-def test_config_loader_rejects_invalid_range_configs(tmp_path: Path, table_toml: str) -> None:
+def test_config_loader_rejects_invalid_range_configs(
+    tmp_path: Path, table_toml: str, expected_match: str
+) -> None:
     cfg_path = tmp_path / "bad_range.toml"
     cfg_path.write_text(
         f'[[tables]]\nowner = "APP"\ntable_name = "T1"\n{table_toml}',
         encoding="utf-8",
     )
-    with pytest.raises(ConfigurationError):
+    with pytest.raises(ConfigurationError, match=expected_match):
         TomlConfigLoader().load_app_config(cfg_path)
+
+
+def test_cli_version_exits_cleanly(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--version"])
+    assert exc_info.value.code == EXIT_OK
+    assert "oracle2parquet 0.1.0" in capsys.readouterr().out
+
+
+def test_select_target_tables_defaults_and_rejects_invalid_selectors() -> None:
+    t1 = TableConfig(owner="APP", table_name="ORDERS", enabled=True)
+    t2 = TableConfig(owner="APP", table_name="ITEMS", enabled=False)
+    app_cfg = AppConfig(tables=(t1, t2))
+    empty_cfg = AppConfig(tables=(t2,))
+
+    assert select_target_tables(app_cfg, []) == (t1,)
+    assert select_target_tables(app_cfg, ["APP.ITEMS", "APP.ORDERS"]) == (t2, t1)
+    with pytest.raises(ConfigurationError, match="no enabled tables"):
+        select_target_tables(empty_cfg, [])
+    with pytest.raises(ConfigurationError, match="not defined in config"):
+        select_target_tables(app_cfg, ["APP.MISSING"])
+    with pytest.raises(ConfigurationError, match="did not specify any table identifiers"):
+        select_target_tables(app_cfg, [" , "])
+
+
+def test_e2e_table_flag_extracts_only_selected_tables(tmp_path: Path) -> None:
+    cfg = _write_config(tmp_path, extra_table=True)
+    runtime = _make_runtime(total_count=3)
+    code = main(["--config", str(cfg), "--table", "APP.ITEMS"], runtime=runtime)
+
+    assert code == EXIT_OK
+    assert (tmp_path / "output" / "_manifests" / "tables" / "APP_ITEMS.json").exists()
+    assert not (tmp_path / "output" / "APP.ORDERS").exists()
+
+
+def test_e2e_validate_rejects_config_hash_mismatch_and_max_chunks(tmp_path: Path) -> None:
+    log_file = tmp_path / "val.log"
+    cfg = _write_config(tmp_path, chunk_width=10, log_file=log_file)
+    assert main(["--config", str(cfg)], runtime=_make_runtime()) == EXIT_OK
+
+    cfg_hash = _write_config(tmp_path, chunk_width=5, log_file=log_file)
+    hash_code = main(["--config", str(cfg_hash), "--validate"], runtime=_make_runtime())
+
+    cfg_max = _write_config(tmp_path, chunk_width=1, log_file=log_file)
+    max_code = main(["--config", str(cfg_max), "--validate"], runtime=_make_runtime())
+
+    assert (hash_code, max_code) == (EXIT_ERROR, EXIT_ERROR)
+    assert "config hash mismatch" in log_file.read_text(encoding="utf-8")
+
+
+def test_e2e_writes_ready_jsonl_and_skips_completed_on_rerun(tmp_path: Path) -> None:
+    cfg = _write_config(tmp_path)
+    assert main(["--config", str(cfg)], runtime=_make_runtime(total_count=3)) == EXIT_OK
+
+    ready_path = tmp_path / "output" / "_manifests" / "tables" / "APP_ORDERS.ready.jsonl"
+    first_lines = ready_path.read_text(encoding="utf-8").splitlines()
+
+    reader2 = InMemoryChunkReader({}, total_row_count=3)
+    runtime2 = CliRuntime(
+        schema_catalog=InMemoryPlanningSchemaCatalog({ORDERS_ID: ORDERS_COLS}),
+        min_max_provider=InMemoryMinMaxProvider({(ORDERS_ID, "ID"): (0, 20)}),
+        chunk_reader=reader2,
+        disk_monitor=InMemoryDiskSpaceMonitor(10_000_000),
+        backoff=RecordingBackoff(),
+    )
+    assert main(["--config", str(cfg)], runtime=runtime2) == EXIT_OK
+    assert len(first_lines) == 3
+    assert reader2.call_order == []
+    assert ready_path.read_text(encoding="utf-8").splitlines() == first_lines
+
+
+def test_keyboard_interrupt_maps_to_exit_signal(tmp_path: Path) -> None:
+    cfg = _write_config(tmp_path)
+
+    class _InterruptMonitor:
+        def ensure_free_space(self, path: Path, required_bytes: int) -> int:
+            _ = (path, required_bytes)
+            raise KeyboardInterrupt
+
+    code = main(
+        ["--config", str(cfg), "--validate"],
+        runtime=CliRuntime(
+            schema_catalog=InMemoryPlanningSchemaCatalog({ORDERS_ID: ORDERS_COLS}),
+            min_max_provider=InMemoryMinMaxProvider({(ORDERS_ID, "ID"): (0, 20)}),
+            chunk_reader=InMemoryChunkReader({}, total_row_count=0),
+            disk_monitor=_InterruptMonitor(),
+        ),
+    )
+    assert map_exception_to_exit_code(KeyboardInterrupt()) == EXIT_SIGNAL
+    assert code == EXIT_SIGNAL

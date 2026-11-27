@@ -13,11 +13,9 @@ import pytest
 from oracle2parquet.adapters.outbound.disk_space_monitor import PosixDiskSpaceMonitor
 from oracle2parquet.adapters.outbound.parquet_writer import PyArrowParquetWriter
 from oracle2parquet.adapters.outbound.sqlite_state_repository import SqliteStateRepository
-from oracle2parquet.contracts.manifest import (
-    ManifestChunkEntry,
-    ManifestFileEntry,
-    ManifestVerification,
-    TableManifest,
+from oracle2parquet.application.manifest import (
+    VerifyAndPublishManifestInput,
+    VerifyAndPublishManifestUseCase,
 )
 from oracle2parquet.domain.chunking import ChunkSpec, build_chunk_plan
 from oracle2parquet.domain.config import TableConfig
@@ -159,22 +157,96 @@ def test_evacuation_resume_and_manifest_serialization_integration(tmp_path: Path
         repo.save_plan(plan)
         repo.mark_chunk_completed(plan.table, "full", write_result)
         (output_dir / "APP.ORDERS" / write_result.files[0].file_name).unlink()
+        manifest_out = VerifyAndPublishManifestUseCase(state_repository=repo).execute(
+            VerifyAndPublishManifestInput(table=cfg, output_dir=output_dir, verify_count=False)
+        )
         persisted = repo.list_chunks(plan.table)
 
-    file_rec = write_result.files[0]
-    manifest = TableManifest(
-        table_name=plan.table.qualified_name,
-        config_hash=plan.config_hash,
-        status="completed",
-        total_rows=persisted[0].row_count,
-        chunks=(ManifestChunkEntry("full", "completed", 1, (file_rec.file_name,)),),
-        files=(ManifestFileEntry(file_rec.file_name, file_rec.byte_size, 1),),
-        verification=ManifestVerification(footer_matched=True),
-        started_at="2025-05-01T00:00:00+00:00",
-        finished_at="2025-05-01T00:01:00+00:00",
-    )
-    decoded = json.loads(manifest.to_json())
+    decoded = json.loads(manifest_out.manifest_path.read_text(encoding="utf-8"))
     assert persisted[0].status == "completed"
     assert persisted[0].files == write_result.files
+    assert decoded["status"] == "completed"
     assert decoded["total_rows"] == 1
     assert decoded["verification"]["footer_matched"] is True
+
+
+def test_writes_parquet_format_version_2_6_and_aggregates_batches(tmp_path: Path) -> None:
+    request = _sample_request(tmp_path, max_part_rows=10)
+    ts = datetime(2025, 1, 1, 0, 0, 0)
+    b1 = [[1, Decimal("1.00"), ts, "a"]]
+    b2 = [[2, Decimal("2.00"), ts, "b"]]
+
+    result = PyArrowParquetWriter().write_chunk(request, iter([b1, b2]))
+    out_file = tmp_path / "APP.ORDERS" / result.files[0].file_name
+    meta = pq.read_metadata(out_file)
+
+    assert len(result.files) == 1
+    assert result.row_count == 2
+    assert meta.format_version == "2.6"
+
+
+def test_exact_max_part_rows_boundary_produces_single_part(tmp_path: Path) -> None:
+    request = _sample_request(tmp_path, max_part_rows=2)
+    ts = datetime(2025, 1, 1, 0, 0, 0)
+    rows = [[1, Decimal("1.00"), ts, "a"], [2, Decimal("2.00"), ts, "b"]]
+
+    result = PyArrowParquetWriter().write_chunk(request, iter([rows]))
+
+    assert len(result.files) == 1
+    assert result.files[0].row_count == 2
+
+
+def test_writes_decimal128_38_0_and_boundary_timestamps(tmp_path: Path) -> None:
+    schema = (
+        ("BIG_NUM", ArrowColumnType(kind="decimal128", precision=38, scale=0)),
+        ("TS", ArrowColumnType(kind="timestamp_us")),
+    )
+    req = ChunkWriteRequest(
+        table=TableIdentifier("APP", "BOUNDS"),
+        chunk=ChunkSpec("full", "full", None, None, True),
+        schema=schema,
+        output_dir=tmp_path,
+        max_part_rows=10,
+        max_part_bytes=10_000_000,
+    )
+    max_dec = Decimal("1" + "0" * 37)
+    rows = [[max_dec, datetime(1, 1, 1, 0, 0, 0)], [-max_dec, datetime(9999, 12, 31, 23, 59, 59)]]
+
+    result = PyArrowParquetWriter().write_chunk(req, iter([rows]))
+    table = pq.read_table(tmp_path / "APP.BOUNDS" / result.files[0].file_name)
+
+    assert table.to_pydict()["BIG_NUM"] == [max_dec, -max_dec]
+    assert table.to_pydict()["TS"] == [
+        datetime(1, 1, 1, 0, 0, 0),
+        datetime(9999, 12, 31, 23, 59, 59),
+    ]
+
+
+def test_empty_batch_iterator_produces_no_files(tmp_path: Path) -> None:
+    request = _sample_request(tmp_path)
+    result = PyArrowParquetWriter().write_chunk(request, iter([]))
+
+    assert result.row_count == 0
+    assert result.files == ()
+    assert not (tmp_path / "APP.ORDERS").exists()
+
+
+def test_aborts_open_writer_when_disk_guard_triggers_mid_write(tmp_path: Path) -> None:
+    request = _sample_request(tmp_path, max_part_rows=100)
+    ts = datetime(2025, 1, 1, 0, 0, 0)
+    calls = {"n": 0}
+
+    def _free_bytes(_path: Path) -> int:
+        calls["n"] += 1
+        return 10_000 if calls["n"] == 1 else 100
+
+    monitor = PosixDiskSpaceMonitor(free_bytes_provider=_free_bytes)
+    writer = PyArrowParquetWriter(disk_monitor=monitor, required_free_bytes=1024)
+    batches = iter([[[1, Decimal("1.00"), ts, "a"]], [[2, Decimal("2.00"), ts, "b"]]])
+
+    with pytest.raises(DiskSpaceExhaustedError, match="insufficient free disk space"):
+        writer.write_chunk(request, batches)
+
+    table_dir = tmp_path / "APP.ORDERS"
+    assert list(table_dir.glob("*.parquet")) == []
+    assert list(table_dir.glob("*.parquet.tmp")) == []

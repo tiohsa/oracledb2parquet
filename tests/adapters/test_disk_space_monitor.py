@@ -55,3 +55,37 @@ def test_real_statvfs_walks_up_for_nonexistent_output_subdir(tmp_path: Path) -> 
     available = monitor.ensure_free_space(nonexistent, required_bytes=1)
 
     assert available >= 1
+
+
+@pytest.mark.parametrize(
+    ("threshold_bytes", "parallelism", "max_part_bytes", "expected_required"),
+    [
+        (0, 1, 10_000, 10_000),
+        (50_000, 1, 10_000, 60_000),
+        (50_000, 4, 10_000, 90_000),
+    ],
+)
+def test_ensure_threshold_scales_with_parallelism_and_zero_threshold(
+    tmp_path: Path,
+    threshold_bytes: int,
+    parallelism: int,
+    max_part_bytes: int,
+    expected_required: int,
+) -> None:
+    monitor = PosixDiskSpaceMonitor(free_bytes_provider=lambda _p: expected_required)
+    available = monitor.ensure_threshold(
+        path=tmp_path,
+        threshold_bytes=threshold_bytes,
+        parallelism=parallelism,
+        max_part_bytes=max_part_bytes,
+    )
+    assert available == expected_required
+
+
+def test_ensure_free_space_propagates_oserror(tmp_path: Path) -> None:
+    def _failing_provider(_path: Path) -> int:
+        raise OSError("statvfs failed")
+
+    monitor = PosixDiskSpaceMonitor(free_bytes_provider=_failing_provider)
+    with pytest.raises(OSError, match="statvfs failed"):
+        monitor.ensure_free_space(tmp_path, required_bytes=1)

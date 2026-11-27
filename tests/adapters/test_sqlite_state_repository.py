@@ -189,3 +189,79 @@ def test_single_writer_lock_handles_concurrent_chunk_updates(tmp_path: Path) -> 
     assert run is not None
     assert run.status == "completed"
     assert run.finished_at is not None
+
+
+def test_mark_chunk_failed_and_pending_updates_status_and_clears_files(tmp_path: Path) -> None:
+    plan = _make_int_plan()
+    result = ChunkWriteResult(10, (ChunkFileRecord("p1.parquet", 128, 10),))
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        repo.save_plan(plan)
+        repo.mark_chunk_failed(plan.table, "c000001", "ORA-03113: eof")
+        failed = {c.chunk.chunk_id: c for c in repo.list_chunks(plan.table)}["c000001"]
+        repo.mark_chunk_completed(plan.table, "c000002", result)
+        repo.mark_chunk_pending(plan.table, "c000002")
+        reset = {c.chunk.chunk_id: c for c in repo.list_chunks(plan.table)}["c000002"]
+
+    assert (failed.status, failed.error_message) == ("failed", "ORA-03113: eof")
+    assert (reset.status, reset.row_count, reset.error_message, reset.files) == (
+        "pending",
+        0,
+        None,
+        (),
+    )
+
+
+def test_mark_chunk_completed_accepts_zero_row_chunk(tmp_path: Path) -> None:
+    plan = _make_int_plan()
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        repo.save_plan(plan)
+        repo.mark_chunk_completed(plan.table, "c000001", ChunkWriteResult(0, ()))
+        chunk = {c.chunk.chunk_id: c for c in repo.list_chunks(plan.table)}["c000001"]
+
+    assert chunk.status == "completed"
+    assert chunk.row_count == 0
+    assert chunk.files == ()
+
+
+def test_save_plan_persists_full_mode_and_negative_zero_boundaries(tmp_path: Path) -> None:
+    full_cfg = TableConfig(owner="APP", table_name="FULL_TBL", mode="full")
+    full_plan = build_chunk_plan(full_cfg, min_val=None, max_val=None, max_chunks=10)
+    int_cfg = TableConfig(
+        owner="APP",
+        table_name="NEG_TBL",
+        mode="chunked",
+        split_key="ID",
+        split_key_type="int",
+        chunk_width=50,
+    )
+    int_plan = build_chunk_plan(int_cfg, min_val=-100, max_val=0, max_chunks=10)
+
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        repo.save_plan(full_plan)
+        repo.save_plan(int_plan)
+        full_run = repo.get_table_run(full_plan.table)
+        int_run = repo.get_table_run(int_plan.table)
+        int_chunks = repo.list_chunks(int_plan.table)
+
+    assert full_run is not None
+    assert (full_run.initial_min, full_run.initial_max) == (None, None)
+    assert int_run is not None
+    assert (int_run.initial_min, int_run.initial_max) == (-100, 0)
+    assert (int_chunks[0].chunk.start, int_chunks[-1].chunk.end) == (-100, 0)
+
+
+def test_reset_table_removes_ready_jsonl_and_is_idempotent(tmp_path: Path) -> None:
+    output_dir = tmp_path / "output"
+    plan = _make_int_plan("ORDERS")
+    ready_file = output_dir / "_manifests" / "tables" / "APP_ORDERS.ready.jsonl"
+    ready_file.parent.mkdir(parents=True, exist_ok=True)
+    ready_file.write_text('{"chunk_id":"c000001"}\n', encoding="utf-8")
+
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        repo.save_plan(plan)
+        repo.reset_table(plan.table, output_dir)
+        repo.reset_table(plan.table, output_dir)
+        run = repo.get_table_run(plan.table)
+
+    assert run is None
+    assert not ready_file.exists()
