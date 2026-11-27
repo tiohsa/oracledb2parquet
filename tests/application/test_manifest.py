@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
 
+from oracle2parquet.adapters.outbound.in_memory_extraction import InMemoryChunkReader
 from oracle2parquet.adapters.outbound.in_memory_planning import InMemoryMinMaxProvider
 from oracle2parquet.adapters.outbound.sqlite_state_repository import SqliteStateRepository
 from oracle2parquet.application.manifest import (
@@ -16,66 +16,11 @@ from oracle2parquet.application.manifest import (
     append_ready_chunk_files,
     manifest_path_for,
 )
-from oracle2parquet.domain.chunking import BoundaryValue, ChunkSpec, build_chunk_plan
+from oracle2parquet.domain.chunking import build_chunk_plan
 from oracle2parquet.domain.config import TableConfig
-from oracle2parquet.domain.errors import RowCountMismatchError
+from oracle2parquet.domain.errors import DomainError, RowCountMismatchError
 from oracle2parquet.domain.ports import ChunkFileRecord, ChunkWriteResult
-from oracle2parquet.domain.schema import ColumnSpec, TableIdentifier
-
-
-class _StubCountReader:
-    def __init__(self, counts: dict[TableIdentifier, int]) -> None:
-        self._counts = counts
-        self.calls: list[
-            tuple[
-                TableIdentifier,
-                str | None,
-                BoundaryValue | None,
-                BoundaryValue | None,
-                bool,
-            ]
-        ] = []
-
-    def read_chunk(
-        self,
-        table: TableIdentifier,
-        columns: tuple[ColumnSpec, ...],
-        chunk: ChunkSpec,
-        fetch_size: int,
-    ) -> Iterator[Sequence[Sequence[object]]]:
-        del table, columns, chunk, fetch_size
-        return iter(())
-
-    def count_rows(
-        self,
-        table: TableIdentifier,
-        *,
-        split_key: str | None = None,
-        range_start: BoundaryValue | None = None,
-        range_end: BoundaryValue | None = None,
-        include_null_chunk: bool = False,
-    ) -> int:
-        self.calls.append((table, split_key, range_start, range_end, include_null_chunk))
-        return self._counts[table]
-
-
-class _RecordingMinMaxProvider:
-    def __init__(self, bounds: tuple[BoundaryValue | None, BoundaryValue | None]) -> None:
-        self._bounds = bounds
-        self.calls: list[
-            tuple[TableIdentifier, str, BoundaryValue | None, BoundaryValue | None]
-        ] = []
-
-    def get_min_max(
-        self,
-        table: TableIdentifier,
-        split_key: str,
-        *,
-        range_start: BoundaryValue | None = None,
-        range_end: BoundaryValue | None = None,
-    ) -> tuple[BoundaryValue | None, BoundaryValue | None]:
-        self.calls.append((table, split_key, range_start, range_end))
-        return self._bounds
+from oracle2parquet.domain.schema import TableIdentifier
 
 
 def test_publishes_manifest_from_sqlite_after_local_files_evacuated(tmp_path: Path) -> None:
@@ -160,7 +105,7 @@ def test_verify_count_checks_exact_db_count_and_raises_on_mismatch(tmp_path: Pat
     output_dir = tmp_path / "output"
     cfg = TableConfig(owner="APP", table_name="SMALL", mode="full")
     plan = build_chunk_plan(cfg, min_val=None, max_val=None, max_chunks=10)
-    reader = _StubCountReader({plan.table: 42})
+    reader = InMemoryChunkReader(table_row_counts={plan.table: 42})
 
     with SqliteStateRepository(tmp_path / "state.db") as repo:
         repo.save_plan(plan)
@@ -206,8 +151,8 @@ def test_manifest_forwards_range_and_count_params_for_ranged_table(tmp_path: Pat
         include_null_chunk=True,
     )
     plan = build_chunk_plan(cfg, min_val=10, max_val=50, max_chunks=10)
-    min_max = _RecordingMinMaxProvider((10, 50))
-    reader = _StubCountReader({plan.table: 25})
+    min_max = InMemoryMinMaxProvider({(plan.table, "ID"): (10, 50)})
+    reader = InMemoryChunkReader(table_row_counts={plan.table: 25})
 
     with SqliteStateRepository(tmp_path / "state.db") as repo:
         repo.save_plan(plan)
@@ -220,7 +165,102 @@ def test_manifest_forwards_range_and_count_params_for_ranged_table(tmp_path: Pat
         )
 
     assert min_max.calls == [(plan.table, "ID", 10, 50)]
-    assert reader.calls == [(plan.table, "ID", 10, 50, True)]
+    assert reader.count_calls == [(plan.table, "ID", 10, 50, True)]
     assert result.manifest.status == "completed"
     assert result.manifest.verification.min_max_matched is True
     assert result.manifest.verification.db_count == 25
+
+
+def test_raises_when_table_run_is_missing(tmp_path: Path) -> None:
+    cfg = TableConfig(owner="APP", table_name="MISSING", mode="full")
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        use_case = VerifyAndPublishManifestUseCase(repo)
+        with pytest.raises(
+            DomainError, match=r"no persisted state found for table APP\.MISSING"
+        ):
+            use_case.execute(VerifyAndPublishManifestInput(table=cfg, output_dir=tmp_path))
+
+
+def test_raises_when_any_chunk_is_not_completed(tmp_path: Path) -> None:
+    cfg = TableConfig(
+        owner="APP",
+        table_name="PARTIAL",
+        mode="chunked",
+        split_key="ID",
+        split_key_type="int",
+        chunk_width=10,
+    )
+    plan = build_chunk_plan(cfg, min_val=0, max_val=20, max_chunks=10)
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        repo.save_plan(plan)
+        repo.mark_chunk_completed(plan.table, "c000001", ChunkWriteResult(10, ()))
+        use_case = VerifyAndPublishManifestUseCase(
+            repo, min_max_provider=InMemoryMinMaxProvider({(plan.table, "ID"): (0, 20)})
+        )
+        with pytest.raises(DomainError, match="chunk 'c000002' has status 'pending'"):
+            use_case.execute(VerifyAndPublishManifestInput(table=cfg, output_dir=tmp_path))
+
+
+def test_raises_when_min_max_provider_missing_for_chunked_table(tmp_path: Path) -> None:
+    cfg = TableConfig(
+        owner="APP",
+        table_name="ORDERS",
+        mode="chunked",
+        split_key="ID",
+        split_key_type="int",
+        chunk_width=100,
+    )
+    plan = build_chunk_plan(cfg, min_val=0, max_val=50, max_chunks=10)
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        repo.save_plan(plan)
+        repo.mark_chunk_completed(plan.table, "c000001", ChunkWriteResult(50, ()))
+        use_case = VerifyAndPublishManifestUseCase(repo, min_max_provider=None)
+        with pytest.raises(DomainError, match="min_max_provider is required"):
+            use_case.execute(VerifyAndPublishManifestInput(table=cfg, output_dir=tmp_path))
+
+
+def test_raises_when_chunk_reader_missing_for_verify_count(tmp_path: Path) -> None:
+    cfg = TableConfig(owner="APP", table_name="SMALL", mode="full")
+    plan = build_chunk_plan(cfg, min_val=None, max_val=None, max_chunks=10)
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        repo.save_plan(plan)
+        repo.mark_chunk_completed(plan.table, "full", ChunkWriteResult(10, ()))
+        use_case = VerifyAndPublishManifestUseCase(repo, chunk_reader=None)
+        with pytest.raises(DomainError, match=r"chunk_reader is required for COUNT\(\*\)"):
+            use_case.execute(
+                VerifyAndPublishManifestInput(table=cfg, output_dir=tmp_path, verify_count=True)
+            )
+
+
+def test_table_config_verify_count_overrides_false_input(tmp_path: Path) -> None:
+    cfg = TableConfig(owner="APP", table_name="SMALL", mode="full", verify_count=True)
+    plan = build_chunk_plan(cfg, min_val=None, max_val=None, max_chunks=10)
+    reader = InMemoryChunkReader(table_row_counts={plan.table: 15})
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        repo.save_plan(plan)
+        repo.mark_chunk_completed(plan.table, "full", ChunkWriteResult(15, ()))
+        result = VerifyAndPublishManifestUseCase(repo, chunk_reader=reader).execute(
+            VerifyAndPublishManifestInput(table=cfg, output_dir=tmp_path, verify_count=False)
+        )
+
+    assert result.manifest.verification.verify_count_executed is True
+    assert result.manifest.verification.db_count == 15
+    assert len(reader.count_calls) == 1
+
+
+def test_marks_running_table_completed_on_success(tmp_path: Path) -> None:
+    cfg = TableConfig(owner="APP", table_name="SMALL", mode="full")
+    plan = build_chunk_plan(cfg, min_val=None, max_val=None, max_chunks=10)
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        repo.save_plan(plan)
+        repo.mark_chunk_completed(plan.table, "full", ChunkWriteResult(10, ()))
+        initial_run = repo.get_table_run(plan.table)
+        assert initial_run is not None
+        assert initial_run.status == "running"
+        VerifyAndPublishManifestUseCase(repo).execute(
+            VerifyAndPublishManifestInput(table=cfg, output_dir=tmp_path)
+        )
+        run = repo.get_table_run(plan.table)
+
+    assert run is not None
+    assert run.status == "completed"

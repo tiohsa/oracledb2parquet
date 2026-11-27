@@ -21,13 +21,24 @@ class InMemoryChunkReader:
 
     def __init__(
         self,
-        chunk_batches: dict[str, BatchSource],
+        chunk_batches: dict[str, BatchSource] | None = None,
         total_row_count: int = 0,
+        table_row_counts: dict[TableIdentifier, int] | None = None,
     ) -> None:
-        self._chunk_batches = dict(chunk_batches)
+        self._chunk_batches = dict(chunk_batches or {})
         self._total_row_count = total_row_count
+        self._table_row_counts = dict(table_row_counts) if table_row_counts is not None else None
         self.call_order: list[str] = []
         self.attempt_counts: dict[str, int] = {}
+        self.count_calls: list[
+            tuple[
+                TableIdentifier,
+                str | None,
+                BoundaryValue | None,
+                BoundaryValue | None,
+                bool,
+            ]
+        ] = []
 
     def read_chunk(
         self,
@@ -56,8 +67,10 @@ class InMemoryChunkReader:
         range_end: BoundaryValue | None = None,
         include_null_chunk: bool = False,
     ) -> int:
-        """Return configured total row count."""
-        _ = (table, split_key, range_start, range_end, include_null_chunk)
+        """Record call arguments and return configured row count."""
+        self.count_calls.append((table, split_key, range_start, range_end, include_null_chunk))
+        if self._table_row_counts is not None and table in self._table_row_counts:
+            return self._table_row_counts[table]
         return self._total_row_count
 
 

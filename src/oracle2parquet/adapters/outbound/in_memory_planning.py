@@ -49,6 +49,9 @@ class InMemoryMinMaxProvider(MinMaxProviderPort):
         self._bounds = {
             (table, key.strip().upper()): value for (table, key), value in bounds.items()
         }
+        self.calls: list[
+            tuple[TableIdentifier, str, BoundaryValue | None, BoundaryValue | None]
+        ] = []
 
     def get_min_max(
         self,
@@ -59,6 +62,7 @@ class InMemoryMinMaxProvider(MinMaxProviderPort):
         range_end: BoundaryValue | None = None,
     ) -> tuple[BoundaryValue | None, BoundaryValue | None]:
         """Return configured (min, max) bounds clamped to optional range, or (None, None)."""
+        self.calls.append((table, split_key, range_start, range_end))
         min_v, max_v = self._bounds.get((table, split_key.strip().upper()), (None, None))
         if min_v is None or max_v is None:
             return (None, None)
