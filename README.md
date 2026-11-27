@@ -158,6 +158,8 @@ batch_rows = 50000
 | `split_key` | 条件付 | なし | `mode = "chunked"` 時の分割キー列名 |
 | `split_key_type` | 条件付 | なし | 分割キー型（`"int"` または `"datetime"`） |
 | `chunk_width` | 条件付 | なし | チャンク幅（`int` の場合は整数、`datetime` の場合は `"1d"`, `"6h"`, `"30m"` 等の期間文字列または整数秒） |
+| `range_start` | — | なし | `mode = "chunked"` 時の抽出下限（閉区間、片側指定可。`int` は整数、`datetime` は naive な日付/日時） |
+| `range_end` | — | なし | `mode = "chunked"` 時の抽出上限（閉区間、片側指定可。`int` は整数、`datetime` は naive な日付/日時） |
 | `include_null_chunk` | — | `false` | `split_key IS NULL` 専用チャンクを生成するか |
 | `verify_count` | — | `false` | テーブル完了時に `SELECT COUNT(*)` 突合を行うか |
 | `fetch_size` | — | `[global]` 継承 | テーブル単位のフェッチ行数上書き |
@@ -219,7 +221,8 @@ uv run oracle2parquet --config /etc/oracle2parquet/config.toml --reset-table APP
 <output_dir>/
 ├── _manifests/
 │   └── tables/
-│       └── <OWNER>_<TABLE_NAME>.json   # 抽出結果・件数・検証結果マニフェスト
+│       ├── <OWNER>_<TABLE_NAME>.json         # 抽出結果・件数・検証結果マニフェスト
+│       └── <OWNER>_<TABLE_NAME>.ready.jsonl  # 完了チャンクごとの通知ログ（JSON Lines）
 └── <OWNER>.<TABLE_NAME>/
     ├── <OWNER>_<TABLE_NAME>_full_part000001.parquet
     ├── <OWNER>_<TABLE_NAME>_c000001_part000001.parquet
@@ -260,8 +263,11 @@ uv run python verification/verify_cli.py
 ### 個別テスト・チェックの実行
 
 ```bash
-# 全テストを実行
+# 全テストを実行（デフォルトでは E2E テスト `-m e2e` は除外されます）
 uv run pytest
+
+# E2E テストを実行（Oracle Free Docker コンテナが必要）
+uv run pytest -m e2e tests/e2e/
 
 # レイヤーや機能単位でテストを実行
 uv run pytest tests/domain/
@@ -283,7 +289,7 @@ Clean Architecture（`infrastructure -> adapters -> application -> domain`）を
 ```text
 src/oracle2parquet/
 ├── domain/           # エンティティ、値オブジェクト、ドメインエラー、Port 定義（外部依存なし）
-├── application/      # ユースケース（planning, extraction, manifest）
+├── application/      # ユースケース（planning, extraction, manifest, _reference_example）
 ├── adapters/
 │   ├── inbound/      # CLI エントリーポイント
 │   └── outbound/     # Oracle Thin / PyArrow / SQLite / TOML / DiskMonitor 実装
