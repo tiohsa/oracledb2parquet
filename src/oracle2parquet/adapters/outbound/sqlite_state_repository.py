@@ -103,10 +103,58 @@ def _cleanup_chunk_artifacts(table: TableIdentifier, chunk_id: str, output_dir: 
     if not table_dir.exists():
         return
     prefix = f"{table.file_prefix}_{chunk_id}_part"
-    for candidate in table_dir.glob(f"{prefix}*.parquet"):
-        unlink_if_exists(candidate)
-    for candidate in table_dir.glob(f"{prefix}*.parquet.tmp"):
-        unlink_if_exists(candidate)
+    for suffix in ("*.parquet", "*.parquet.tmp"):
+        for candidate in table_dir.glob(f"{prefix}{suffix}"):
+            unlink_if_exists(candidate)
+
+
+def _row_to_table_run(row: sqlite3.Row) -> TableRunRecord:
+    return TableRunRecord(
+        table=TableIdentifier(owner=str(row["owner"]), table_name=str(row["table_name"])),
+        config_hash=str(row["config_hash"]),
+        status=str(row["status"]),
+        initial_min=_decode_boundary(row["initial_min"]),
+        initial_max=_decode_boundary(row["initial_max"]),
+        started_at=str(row["started_at"]),
+        finished_at=str(row["finished_at"]) if row["finished_at"] is not None else None,
+    )
+
+
+def _group_chunk_files(file_rows: list[sqlite3.Row]) -> dict[str, list[ChunkFileRecord]]:
+    files_by_chunk: dict[str, list[ChunkFileRecord]] = {}
+    for file_row in file_rows:
+        chunk_id = str(file_row["chunk_id"])
+        files_by_chunk.setdefault(chunk_id, []).append(
+            ChunkFileRecord(
+                file_name=str(file_row["file_name"]),
+                byte_size=int(file_row["byte_size"]),
+                row_count=int(file_row["row_count"]),
+            )
+        )
+    return files_by_chunk
+
+
+def _row_to_chunk_state(
+    chunk_row: sqlite3.Row,
+    files_by_chunk: dict[str, list[ChunkFileRecord]],
+) -> ChunkStateRecord:
+    chunk_id = str(chunk_row["chunk_id"])
+    spec = ChunkSpec(
+        chunk_id=chunk_id,
+        kind=cast(ChunkKind, str(chunk_row["chunk_kind"])),
+        start=_decode_boundary(chunk_row["range_start"]),
+        end=_decode_boundary(chunk_row["range_end"]),
+        is_final=bool(chunk_row["is_final"]),
+    )
+    return ChunkStateRecord(
+        chunk=spec,
+        status=cast(ChunkStatus, str(chunk_row["status"])),
+        row_count=int(chunk_row["row_count"]),
+        error_message=(
+            str(chunk_row["error_message"]) if chunk_row["error_message"] is not None else None
+        ),
+        files=tuple(files_by_chunk.get(chunk_id, ())),
+    )
 
 
 class SqliteStateRepository:
@@ -158,15 +206,7 @@ class SqliteStateRepository:
             ).fetchone()
         if row is None:
             return None
-        return TableRunRecord(
-            table=TableIdentifier(owner=str(row["owner"]), table_name=str(row["table_name"])),
-            config_hash=str(row["config_hash"]),
-            status=str(row["status"]),
-            initial_min=_decode_boundary(row["initial_min"]),
-            initial_max=_decode_boundary(row["initial_max"]),
-            started_at=str(row["started_at"]),
-            finished_at=str(row["finished_at"]) if row["finished_at"] is not None else None,
-        )
+        return _row_to_table_run(row)
 
     def save_plan(self, plan: ChunkPlan) -> None:
         """Persist a new ChunkPlan or validate config_hash against an existing run."""
@@ -177,52 +217,58 @@ class SqliteStateRepository:
                 (plan.table.owner, plan.table.table_name),
             ).fetchone()
             if existing is not None:
-                persisted_hash = str(existing["config_hash"])
-                if persisted_hash != plan.config_hash:
-                    raise ConfigHashMismatchError(
-                        f"config hash mismatch for {plan.table.qualified_name}: "
-                        f"persisted={persisted_hash}, current={plan.config_hash}"
-                    )
+                self._validate_config_hash(plan, str(existing["config_hash"]))
                 return
-            with self._conn:
-                self._conn.execute(
-                    """
-                    INSERT INTO table_runs (
-                        owner, table_name, config_hash, status,
-                        initial_min, initial_max, started_at, finished_at
-                    ) VALUES (?, ?, ?, 'running', ?, ?, ?, NULL)
-                    """,
+            self._insert_plan(plan, now)
+
+    @staticmethod
+    def _validate_config_hash(plan: ChunkPlan, persisted_hash: str) -> None:
+        if persisted_hash != plan.config_hash:
+            raise ConfigHashMismatchError(
+                f"config hash mismatch for {plan.table.qualified_name}: "
+                f"persisted={persisted_hash}, current={plan.config_hash}"
+            )
+
+    def _insert_plan(self, plan: ChunkPlan, now: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO table_runs (
+                    owner, table_name, config_hash, status,
+                    initial_min, initial_max, started_at, finished_at
+                ) VALUES (?, ?, ?, 'running', ?, ?, ?, NULL)
+                """,
+                (
+                    plan.table.owner,
+                    plan.table.table_name,
+                    plan.config_hash,
+                    _encode_boundary(plan.initial_min),
+                    _encode_boundary(plan.initial_max),
+                    now,
+                ),
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO chunks (
+                    owner, table_name, chunk_id, chunk_kind,
+                    range_start, range_end, is_final,
+                    status, row_count, error_message, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?)
+                """,
+                [
                     (
                         plan.table.owner,
                         plan.table.table_name,
-                        plan.config_hash,
-                        _encode_boundary(plan.initial_min),
-                        _encode_boundary(plan.initial_max),
+                        chunk.chunk_id,
+                        chunk.kind,
+                        _encode_boundary(chunk.start),
+                        _encode_boundary(chunk.end),
+                        1 if chunk.is_final else 0,
                         now,
-                    ),
-                )
-                self._conn.executemany(
-                    """
-                    INSERT INTO chunks (
-                        owner, table_name, chunk_id, chunk_kind,
-                        range_start, range_end, is_final,
-                        status, row_count, error_message, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?)
-                    """,
-                    [
-                        (
-                            plan.table.owner,
-                            plan.table.table_name,
-                            chunk.chunk_id,
-                            chunk.kind,
-                            _encode_boundary(chunk.start),
-                            _encode_boundary(chunk.end),
-                            1 if chunk.is_final else 0,
-                            now,
-                        )
-                        for chunk in plan.chunks
-                    ],
-                )
+                    )
+                    for chunk in plan.chunks
+                ],
+            )
 
     def list_chunks(self, table: TableIdentifier) -> tuple[ChunkStateRecord, ...]:
         """Return all persisted chunks and their current states for a table."""
@@ -247,39 +293,17 @@ class SqliteStateRepository:
                 (table.owner, table.table_name),
             ).fetchall()
 
-        files_by_chunk: dict[str, list[ChunkFileRecord]] = {}
-        for frow in file_rows:
-            cid = str(frow["chunk_id"])
-            files_by_chunk.setdefault(cid, []).append(
-                ChunkFileRecord(
-                    file_name=str(frow["file_name"]),
-                    byte_size=int(frow["byte_size"]),
-                    row_count=int(frow["row_count"]),
-                )
-            )
+        files_by_chunk = _group_chunk_files(file_rows)
+        return tuple(_row_to_chunk_state(chunk_row, files_by_chunk) for chunk_row in chunk_rows)
 
-        records: list[ChunkStateRecord] = []
-        for crow in chunk_rows:
-            cid = str(crow["chunk_id"])
-            spec = ChunkSpec(
-                chunk_id=cid,
-                kind=cast(ChunkKind, str(crow["chunk_kind"])),
-                start=_decode_boundary(crow["range_start"]),
-                end=_decode_boundary(crow["range_end"]),
-                is_final=bool(crow["is_final"]),
-            )
-            records.append(
-                ChunkStateRecord(
-                    chunk=spec,
-                    status=cast(ChunkStatus, str(crow["status"])),
-                    row_count=int(crow["row_count"]),
-                    error_message=(
-                        str(crow["error_message"]) if crow["error_message"] is not None else None
-                    ),
-                    files=tuple(files_by_chunk.get(cid, ())),
-                )
-            )
-        return tuple(records)
+    def _delete_chunk_files(self, table: TableIdentifier, chunk_id: str) -> None:
+        self._conn.execute(
+            """
+            DELETE FROM chunk_files
+            WHERE owner = ? AND table_name = ? AND chunk_id = ?
+            """,
+            (table.owner, table.table_name, chunk_id),
+        )
 
     def _update_chunk_status(
         self,
@@ -291,13 +315,7 @@ class SqliteStateRepository:
         now = _utc_now_iso()
         with self._lock, self._conn:
             if status == "pending":
-                self._conn.execute(
-                    """
-                    DELETE FROM chunk_files
-                    WHERE owner = ? AND table_name = ? AND chunk_id = ?
-                    """,
-                    (table.owner, table.table_name, chunk_id),
-                )
+                self._delete_chunk_files(table, chunk_id)
                 self._conn.execute(
                     """
                     UPDATE chunks
@@ -326,13 +344,7 @@ class SqliteStateRepository:
         """Persist finalized file metadata and mark a chunk completed."""
         now = _utc_now_iso()
         with self._lock, self._conn:
-            self._conn.execute(
-                """
-                DELETE FROM chunk_files
-                WHERE owner = ? AND table_name = ? AND chunk_id = ?
-                """,
-                (table.owner, table.table_name, chunk_id),
-            )
+            self._delete_chunk_files(table, chunk_id)
             self._conn.executemany(
                 """
                 INSERT INTO chunk_files (
@@ -401,23 +413,28 @@ class SqliteStateRepository:
             for chunk_id in chunk_ids:
                 _cleanup_chunk_artifacts(table, chunk_id, output_dir)
             if chunk_ids:
-                with self._conn:
-                    self._conn.executemany(
-                        """
-                        DELETE FROM chunk_files
-                        WHERE owner = ? AND table_name = ? AND chunk_id = ?
-                        """,
-                        [(table.owner, table.table_name, cid) for cid in chunk_ids],
-                    )
-                    self._conn.executemany(
-                        """
-                        UPDATE chunks
-                        SET status = 'pending', row_count = 0, error_message = NULL, updated_at = ?
-                        WHERE owner = ? AND table_name = ? AND chunk_id = ?
-                        """,
-                        [(now, table.owner, table.table_name, cid) for cid in chunk_ids],
-                    )
+                self._reset_chunks_in_db(table, chunk_ids, now)
         return chunk_ids
+
+    def _reset_chunks_in_db(
+        self, table: TableIdentifier, chunk_ids: tuple[str, ...], updated_at: str
+    ) -> None:
+        with self._conn:
+            self._conn.executemany(
+                """
+                DELETE FROM chunk_files
+                WHERE owner = ? AND table_name = ? AND chunk_id = ?
+                """,
+                [(table.owner, table.table_name, chunk_id) for chunk_id in chunk_ids],
+            )
+            self._conn.executemany(
+                """
+                UPDATE chunks
+                SET status = 'pending', row_count = 0, error_message = NULL, updated_at = ?
+                WHERE owner = ? AND table_name = ? AND chunk_id = ?
+                """,
+                [(updated_at, table.owner, table.table_name, chunk_id) for chunk_id in chunk_ids],
+            )
 
     def reset_table(self, table: TableIdentifier, output_dir: Path) -> None:
         """Delete persisted state, output files, staging, and table manifest for one table."""

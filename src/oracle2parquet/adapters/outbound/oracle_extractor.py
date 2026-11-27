@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -67,6 +68,16 @@ def escape_oracle_identifier(name: str) -> str:
     return f'"{normalized}"'
 
 
+def _escape_qualified_table(table: TableIdentifier) -> str:
+    return f"{escape_oracle_identifier(table.owner)}.{escape_oracle_identifier(table.table_name)}"
+
+
+def _build_select_sql(projection: str, table: TableIdentifier, where_clause: str = "") -> str:
+    qualified = _escape_qualified_table(table)
+    parts = ("SELECT", projection, "FROM", qualified)
+    return " ".join((*parts, where_clause)) if where_clause else " ".join(parts)
+
+
 def _build_range_where_clause(
     escaped_key: str,
     range_start: BoundaryValue | None,
@@ -101,10 +112,7 @@ def build_chunk_query(
         raise PermanentOracleError(f"no columns provided for table {table.qualified_name}")
     col_names = {col.name for col in columns}
     select_list = ", ".join(escape_oracle_identifier(col.name) for col in columns)
-    qualified = (
-        escape_oracle_identifier(table.owner) + "." + escape_oracle_identifier(table.table_name)
-    )
-    base_sql = " ".join(("SELECT", select_list, "FROM", qualified))
+    base_sql = _build_select_sql(select_list, table)
 
     if chunk.kind == "full":
         return base_sql, {}
@@ -257,6 +265,29 @@ def _decimal_output_type_handler(
     return None
 
 
+def _row_to_column_spec(row: Sequence[object]) -> ColumnSpec:
+    return ColumnSpec(
+        name=str(row[0]),
+        data_type=str(row[1]),
+        precision=int(row[2]) if isinstance(row[2], (int, Decimal)) else None,
+        scale=int(row[3]) if isinstance(row[3], (int, Decimal)) else None,
+        nullable=str(row[4]).upper() != "N",
+    )
+
+
+def _convert_batch(
+    raw_rows: Sequence[Sequence[object]],
+    col_types: tuple[tuple[str, ArrowColumnType], ...],
+) -> list[list[object]]:
+    return [
+        [
+            convert_cell_value(cell, col_type, col_name)
+            for cell, (col_name, col_type) in zip(row, col_types, strict=True)
+        ]
+        for row in raw_rows
+    ]
+
+
 class OracleThinAdapter:
     """python-oracledb Thin-mode adapter for schema catalog, MIN/MAX, and chunk streaming."""
 
@@ -302,25 +333,9 @@ class OracleThinAdapter:
             "WHERE OWNER = :owner AND TABLE_NAME = :table_name "
             "ORDER BY COLUMN_ID"
         )
-        conn = self._open_tracked_connection()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(sql, {"owner": table.owner, "table_name": table.table_name})
-                rows = cur.fetchall()
-            return tuple(
-                ColumnSpec(
-                    name=str(r[0]),
-                    data_type=str(r[1]),
-                    precision=int(r[2]) if r[2] is not None else None,
-                    scale=int(r[3]) if r[3] is not None else None,
-                    nullable=str(r[4]).upper() != "N",
-                )
-                for r in rows
-            )
-        except Exception as exc:
-            raise classify_oracle_error(exc, self._credentials.password) from exc
-        finally:
-            self._close_tracked_connection(conn)
+        with self._managed_connection() as conn, conn.cursor() as cursor:
+            cursor.execute(sql, {"owner": table.owner, "table_name": table.table_name})
+            return tuple(_row_to_column_spec(row) for row in cursor.fetchall())
 
     def get_min_max(
         self,
@@ -332,25 +347,15 @@ class OracleThinAdapter:
     ) -> tuple[BoundaryValue | None, BoundaryValue | None]:
         """Query MIN and MAX of a validated split key column."""
         escaped_key = escape_oracle_identifier(split_key)
-        qualified = (
-            f"{escape_oracle_identifier(table.owner)}.{escape_oracle_identifier(table.table_name)}"
-        )
         where_clause, binds = _build_range_where_clause(escaped_key, range_start, range_end)
-        parts = ("SELECT", f"MIN({escaped_key}), MAX({escaped_key})", "FROM", qualified)
-        sql = " ".join((*parts, where_clause)) if where_clause else " ".join(parts)
-        conn = self._open_tracked_connection()
-        try:
-            with conn.cursor() as cur:
-                cur.outputtypehandler = _decimal_output_type_handler
-                cur.execute(sql, binds)
-                row = cur.fetchone()
-            if row is None or (row[0] is None and row[1] is None):
-                return (None, None)
-            return (self._normalize_boundary(row[0]), self._normalize_boundary(row[1]))
-        except Exception as exc:
-            raise classify_oracle_error(exc, self._credentials.password) from exc
-        finally:
-            self._close_tracked_connection(conn)
+        sql = _build_select_sql(f"MIN({escaped_key}), MAX({escaped_key})", table, where_clause)
+        with self._managed_connection() as conn, conn.cursor() as cursor:
+            cursor.outputtypehandler = _decimal_output_type_handler
+            cursor.execute(sql, binds)
+            row = cursor.fetchone()
+        if row is None or (row[0] is None and row[1] is None):
+            return (None, None)
+        return (self._normalize_boundary(row[0]), self._normalize_boundary(row[1]))
 
     def read_chunk(
         self,
@@ -363,27 +368,12 @@ class OracleThinAdapter:
         split_key = self._split_keys.get(table)
         sql, binds = build_chunk_query(table, columns, chunk, split_key=split_key)
         col_types = tuple((col.name, map_oracle_column_type(col)) for col in columns)
-        conn = self._open_tracked_connection()
-        try:
-            with conn.cursor() as cur:
-                cur.arraysize = fetch_size
-                cur.outputtypehandler = _decimal_output_type_handler
-                cur.execute(sql, binds)
-                while True:
-                    raw_rows = cur.fetchmany(fetch_size)
-                    if not raw_rows:
-                        break
-                    yield [
-                        [
-                            convert_cell_value(cell, col_type, col_name)
-                            for cell, (col_name, col_type) in zip(row, col_types, strict=True)
-                        ]
-                        for row in raw_rows
-                    ]
-        except Exception as exc:
-            raise classify_oracle_error(exc, self._credentials.password) from exc
-        finally:
-            self._close_tracked_connection(conn)
+        with self._managed_connection() as conn, conn.cursor() as cursor:
+            cursor.arraysize = fetch_size
+            cursor.outputtypehandler = _decimal_output_type_handler
+            cursor.execute(sql, binds)
+            while raw_rows := cursor.fetchmany(fetch_size):
+                yield _convert_batch(raw_rows, col_types)
 
     def count_rows(
         self,
@@ -395,9 +385,6 @@ class OracleThinAdapter:
         include_null_chunk: bool = False,
     ) -> int:
         """Execute exact SELECT COUNT(*) for the table or configured extraction range."""
-        qualified = (
-            f"{escape_oracle_identifier(table.owner)}.{escape_oracle_identifier(table.table_name)}"
-        )
         binds: dict[str, object] = {}
         where_clause = ""
         if range_start is not None or range_end is not None:
@@ -409,14 +396,17 @@ class OracleThinAdapter:
             where_clause, binds = _build_range_where_clause(
                 escaped_key, range_start, range_end, include_null=include_null_chunk
             )
-        parts = ("SELECT", "COUNT(*)", "FROM", qualified)
-        sql = " ".join((*parts, where_clause)) if where_clause else " ".join(parts)
+        sql = _build_select_sql("COUNT(*)", table, where_clause)
+        with self._managed_connection() as conn, conn.cursor() as cursor:
+            cursor.execute(sql, binds)
+            row = cursor.fetchone()
+        return int(row[0]) if row is not None else 0
+
+    @contextmanager
+    def _managed_connection(self) -> Iterator[Any]:
         conn = self._open_tracked_connection()
         try:
-            with conn.cursor() as cur:
-                cur.execute(sql, binds)
-                row = cur.fetchone()
-            return int(row[0]) if row is not None else 0
+            yield conn
         except Exception as exc:
             raise classify_oracle_error(exc, self._credentials.password) from exc
         finally:
@@ -438,12 +428,8 @@ class OracleThinAdapter:
 
     @staticmethod
     def _normalize_boundary(raw: object) -> BoundaryValue:
-        if isinstance(raw, datetime):
-            return _convert_timestamp(raw, "SPLIT_KEY")
         if isinstance(raw, date):
             return _convert_timestamp(raw, "SPLIT_KEY")
-        if isinstance(raw, Decimal):
-            return _convert_int64(raw, "SPLIT_KEY")
         if isinstance(raw, int) and not isinstance(raw, bool):
             return raw
         return cast(BoundaryValue, _convert_int64(raw, "SPLIT_KEY"))

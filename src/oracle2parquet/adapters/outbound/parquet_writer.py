@@ -63,8 +63,8 @@ def _rows_to_table(
         for idx in range(col_count):
             columns[idx].append(row[idx])
     arrays = [
-        pa.array(col_vals, type=arrow_schema.field(idx).type)
-        for idx, col_vals in enumerate(columns)
+        pa.array(column_values, type=arrow_schema.field(idx).type)
+        for idx, column_values in enumerate(columns)
     ]
     return pa.Table.from_arrays(arrays, schema=arrow_schema)
 
@@ -100,22 +100,28 @@ class _PartFileSession:
         if self._disk_monitor is not None and self._required_free_bytes > 0:
             self._disk_monitor.ensure_free_space(self.table_dir, self._required_free_bytes)
 
-    def _open_next_part(self) -> None:
-        self._check_disk_space()
+    def _open_next_part(self) -> tuple[pq.ParquetWriter, Path]:
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         self._part_index += 1
         prefix = f"{self._request.table.file_prefix}_{self._request.chunk.chunk_id}"
         file_name = f"{prefix}_part{self._part_index:06d}.parquet"
         tmp_path = self.staging_dir / f"{file_name}.tmp"
-        self._writer = pq.ParquetWriter(
+        writer = pq.ParquetWriter(
             str(tmp_path),
             self._arrow_schema,
             compression=PARQUET_COMPRESSION,
             version=PARQUET_VERSION,
         )
+        self._writer = writer
         self._tmp_path = tmp_path
         self._file_name = file_name
         self._part_rows = 0
+        return writer, tmp_path
+
+    def _ensure_open_writer(self) -> tuple[pq.ParquetWriter, Path]:
+        if self._writer is not None and self._tmp_path is not None:
+            return self._writer, self._tmp_path
+        return self._open_next_part()
 
     def finalize_current_part(self) -> None:
         """Close, fsync, and rename the active .parquet.tmp file inside staging."""
@@ -146,18 +152,14 @@ class _PartFileSession:
         total = len(rows)
         max_rows = self._request.max_part_rows
         while offset < total:
-            if self._writer is None:
-                self._open_next_part()
             self._check_disk_space()
+            writer, tmp_path = self._ensure_open_writer()
             remaining_in_part = max(1, max_rows - self._part_rows)
             chunk_slice = rows[offset : offset + remaining_in_part]
-            table = _rows_to_table(chunk_slice, self._arrow_schema)
-            if self._writer is None or self._tmp_path is None:
-                raise RuntimeError("part writer was not initialized")
-            self._writer.write_table(table)
+            writer.write_table(_rows_to_table(chunk_slice, self._arrow_schema))
             self._part_rows += len(chunk_slice)
             offset += len(chunk_slice)
-            compressed_bytes = self._tmp_path.stat().st_size
+            compressed_bytes = tmp_path.stat().st_size
             if (
                 self._part_rows >= max_rows
                 or compressed_bytes >= self._request.max_part_bytes
@@ -197,6 +199,21 @@ class PyArrowParquetWriter:
             disk_monitor=self._disk_monitor,
             required_free_bytes=self._required_free_bytes,
         )
+        fetched_rows = self._write_batches(session, batches)
+
+        if fetched_rows == 0:
+            remove_tree_if_exists(session.staging_dir)
+            return ChunkWriteResult(row_count=0, files=())
+
+        records = self._verify_footers(request, session.staged_parts, fetched_rows)
+        self._promote_parts(session)
+        return ChunkWriteResult(row_count=fetched_rows, files=records)
+
+    @staticmethod
+    def _write_batches(
+        session: _PartFileSession,
+        batches: Iterator[Sequence[Sequence[object]]],
+    ) -> int:
         fetched_rows = 0
         try:
             for batch in batches:
@@ -208,14 +225,7 @@ class PyArrowParquetWriter:
         except Exception:
             session.abort_open_writer()
             raise
-
-        if fetched_rows == 0:
-            remove_tree_if_exists(session.staging_dir)
-            return ChunkWriteResult(row_count=0, files=())
-
-        records = self._verify_footers(request, session.staged_parts, fetched_rows)
-        self._promote_parts(session)
-        return ChunkWriteResult(row_count=fetched_rows, files=records)
+        return fetched_rows
 
     def _verify_footers(
         self,
