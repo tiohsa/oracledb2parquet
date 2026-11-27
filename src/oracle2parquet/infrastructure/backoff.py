@@ -15,7 +15,5 @@ class SleepBackoff:
         """Wait for up to `seconds`, waking early if stop_event is set."""
         if seconds <= 0:
             return
-        if self._stop_event is not None:
-            self._stop_event.wait(timeout=seconds)
-            return
-        threading.Event().wait(timeout=seconds)
+        event = self._stop_event if self._stop_event is not None else threading.Event()
+        event.wait(timeout=seconds)

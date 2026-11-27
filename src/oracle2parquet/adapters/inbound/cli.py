@@ -185,25 +185,21 @@ def map_exception_to_exit_code(exc: BaseException) -> int:
     return EXIT_ERROR
 
 
-def _resolve_ports(
-    app_config: AppConfig,
-    runtime: CliRuntime,
-    config_loader: ConfigLoaderPort,
-    secrets: list[str],
-) -> _ResolvedPorts:
-    stop_coordinator = runtime.stop_coordinator or StopCoordinator()
-    disk_monitor = runtime.disk_monitor or PosixDiskSpaceMonitor()
-    required_free = compute_required_free_bytes(
+def _required_free_bytes(app_config: AppConfig) -> int:
+    return compute_required_free_bytes(
         app_config.disk_free_threshold_bytes,
         app_config.parallelism,
         app_config.max_part_bytes,
     )
-    parquet_writer = runtime.parquet_writer or PyArrowParquetWriter(
-        disk_monitor=disk_monitor,
-        required_free_bytes=required_free,
-    )
-    backoff = runtime.backoff or SleepBackoff(stop_coordinator.stop_event)
 
+
+def _resolve_oracle_ports(
+    app_config: AppConfig,
+    runtime: CliRuntime,
+    config_loader: ConfigLoaderPort,
+    stop_coordinator: StopCoordinator,
+    secrets: list[str],
+) -> tuple[SchemaCatalogPort, MinMaxProviderPort, ChunkReaderPort]:
     needs_oracle = (
         runtime.schema_catalog is None
         or runtime.min_max_provider is None
@@ -225,7 +221,25 @@ def _resolve_ports(
     chunk_reader = runtime.chunk_reader or oracle_adapter
     if schema_catalog is None or min_max_provider is None or chunk_reader is None:
         raise ConfigurationError("failed to initialize Oracle outbound ports")
+    return schema_catalog, min_max_provider, chunk_reader
 
+
+def _resolve_ports(
+    app_config: AppConfig,
+    runtime: CliRuntime,
+    config_loader: ConfigLoaderPort,
+    secrets: list[str],
+) -> _ResolvedPorts:
+    stop_coordinator = runtime.stop_coordinator or StopCoordinator()
+    disk_monitor = runtime.disk_monitor or PosixDiskSpaceMonitor()
+    parquet_writer = runtime.parquet_writer or PyArrowParquetWriter(
+        disk_monitor=disk_monitor,
+        required_free_bytes=_required_free_bytes(app_config),
+    )
+    backoff = runtime.backoff or SleepBackoff(stop_coordinator.stop_event)
+    schema_catalog, min_max_provider, chunk_reader = _resolve_oracle_ports(
+        app_config, runtime, config_loader, stop_coordinator, secrets
+    )
     return _ResolvedPorts(
         schema_catalog=schema_catalog,
         min_max_provider=min_max_provider,
@@ -243,12 +257,7 @@ def _run_validate(
     ports: _ResolvedPorts,
     logger: logging.Logger,
 ) -> int:
-    required_free = compute_required_free_bytes(
-        app_config.disk_free_threshold_bytes,
-        app_config.parallelism,
-        app_config.max_part_bytes,
-    )
-    ports.disk_monitor.ensure_free_space(app_config.output_dir, required_free)
+    ports.disk_monitor.ensure_free_space(app_config.output_dir, _required_free_bytes(app_config))
     planner = PlanTableUseCase(ports.schema_catalog, ports.min_max_provider)
 
     with SqliteStateRepository(app_config.state_db_path) as repo:
@@ -275,6 +284,68 @@ def _run_validate(
     return EXIT_OK
 
 
+@dataclass(frozen=True, slots=True)
+class _TableExtractionContext:
+    app_config: AppConfig
+    repo: SqliteStateRepository
+    planner: PlanTableUseCase
+    extract_use_case: ExtractTableUseCase
+    manifest_use_case: VerifyAndPublishManifestUseCase
+    verify_count: bool
+    logger: logging.Logger
+
+
+def _extract_single_table(table_cfg: TableConfig, ctx: _TableExtractionContext) -> None:
+    app_config = ctx.app_config
+    planned = ctx.planner.execute(
+        PlanTableInput(table=table_cfg, max_chunks=app_config.max_chunks)
+    )
+    prior_completed = {
+        c.chunk.chunk_id
+        for c in ctx.repo.list_chunks(table_cfg.identifier)
+        if c.status == "completed"
+    }
+    extract_out = ctx.extract_use_case.execute(
+        ExtractTableInput(
+            table=table_cfg,
+            columns=planned.columns,
+            arrow_schema=planned.arrow_schema,
+            chunk_plan=planned.chunk_plan,
+            output_dir=app_config.output_dir,
+            parallelism=app_config.parallelism,
+            fetch_size=app_config.effective_fetch_size(table_cfg),
+            batch_rows=app_config.effective_batch_rows(table_cfg),
+            max_part_rows=app_config.max_part_rows,
+            max_part_bytes=app_config.max_part_bytes,
+            disk_free_threshold_bytes=app_config.disk_free_threshold_bytes,
+            max_retries=app_config.max_retries,
+            retry_backoff_seconds=app_config.retry_backoff_seconds,
+        )
+    )
+    for chunk_state in ctx.repo.list_chunks(table_cfg.identifier):
+        if chunk_state.chunk.chunk_id not in prior_completed and chunk_state.files:
+            append_ready_chunk_files(
+                app_config.output_dir,
+                table_cfg.identifier,
+                chunk_state.chunk.chunk_id,
+                chunk_state.files,
+            )
+    manifest_out = ctx.manifest_use_case.execute(
+        VerifyAndPublishManifestInput(
+            table=table_cfg,
+            output_dir=app_config.output_dir,
+            verify_count=ctx.verify_count,
+        )
+    )
+    ctx.logger.info(
+        "completed table %s: rows=%d skipped=%d manifest=%s",
+        table_cfg.full_name,
+        extract_out.total_rows,
+        extract_out.skipped_chunks,
+        manifest_out.manifest_path,
+    )
+
+
 def _run_extract(
     app_config: AppConfig,
     tables: tuple[TableConfig, ...],
@@ -282,80 +353,36 @@ def _run_extract(
     verify_count: bool,
     logger: logging.Logger,
 ) -> int:
-    required_free = compute_required_free_bytes(
-        app_config.disk_free_threshold_bytes,
-        app_config.parallelism,
-        app_config.max_part_bytes,
-    )
-    ports.disk_monitor.ensure_free_space(app_config.output_dir, required_free)
+    ports.disk_monitor.ensure_free_space(app_config.output_dir, _required_free_bytes(app_config))
     planner = PlanTableUseCase(ports.schema_catalog, ports.min_max_provider)
     restore_signals = ports.stop_coordinator.install_signal_handlers()
     try:
         with SqliteStateRepository(app_config.state_db_path) as repo:
-            extract_use_case = ExtractTableUseCase(
-                ExtractTableDeps(
-                    state_repo=repo,
+            ctx = _TableExtractionContext(
+                app_config=app_config,
+                repo=repo,
+                planner=planner,
+                extract_use_case=ExtractTableUseCase(
+                    ExtractTableDeps(
+                        state_repo=repo,
+                        chunk_reader=ports.chunk_reader,
+                        parquet_writer=ports.parquet_writer,
+                        disk_monitor=ports.disk_monitor,
+                        backoff=ports.backoff,
+                        stop_controller=ports.stop_coordinator,
+                        chunk_cleaner=FsChunkCleaner(),
+                    )
+                ),
+                manifest_use_case=VerifyAndPublishManifestUseCase(
+                    state_repository=repo,
+                    min_max_provider=ports.min_max_provider,
                     chunk_reader=ports.chunk_reader,
-                    parquet_writer=ports.parquet_writer,
-                    disk_monitor=ports.disk_monitor,
-                    backoff=ports.backoff,
-                    stop_controller=ports.stop_coordinator,
-                    chunk_cleaner=FsChunkCleaner(),
-                )
-            )
-            manifest_use_case = VerifyAndPublishManifestUseCase(
-                state_repository=repo,
-                min_max_provider=ports.min_max_provider,
-                chunk_reader=ports.chunk_reader,
+                ),
+                verify_count=verify_count,
+                logger=logger,
             )
             for table_cfg in tables:
-                planned = planner.execute(
-                    PlanTableInput(table=table_cfg, max_chunks=app_config.max_chunks)
-                )
-                prior_completed = {
-                    c.chunk.chunk_id
-                    for c in repo.list_chunks(table_cfg.identifier)
-                    if c.status == "completed"
-                }
-                extract_out = extract_use_case.execute(
-                    ExtractTableInput(
-                        table=table_cfg,
-                        columns=planned.columns,
-                        arrow_schema=planned.arrow_schema,
-                        chunk_plan=planned.chunk_plan,
-                        output_dir=app_config.output_dir,
-                        parallelism=app_config.parallelism,
-                        fetch_size=app_config.effective_fetch_size(table_cfg),
-                        batch_rows=app_config.effective_batch_rows(table_cfg),
-                        max_part_rows=app_config.max_part_rows,
-                        max_part_bytes=app_config.max_part_bytes,
-                        disk_free_threshold_bytes=app_config.disk_free_threshold_bytes,
-                        max_retries=app_config.max_retries,
-                        retry_backoff_seconds=app_config.retry_backoff_seconds,
-                    )
-                )
-                for chunk_state in repo.list_chunks(table_cfg.identifier):
-                    if chunk_state.chunk.chunk_id not in prior_completed and chunk_state.files:
-                        append_ready_chunk_files(
-                            app_config.output_dir,
-                            table_cfg.identifier,
-                            chunk_state.chunk.chunk_id,
-                            chunk_state.files,
-                        )
-                manifest_out = manifest_use_case.execute(
-                    VerifyAndPublishManifestInput(
-                        table=table_cfg,
-                        output_dir=app_config.output_dir,
-                        verify_count=verify_count,
-                    )
-                )
-                logger.info(
-                    "completed table %s: rows=%d skipped=%d manifest=%s",
-                    table_cfg.full_name,
-                    extract_out.total_rows,
-                    extract_out.skipped_chunks,
-                    manifest_out.manifest_path,
-                )
+                _extract_single_table(table_cfg, ctx)
     finally:
         restore_signals()
     return EXIT_OK

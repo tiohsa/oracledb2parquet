@@ -8,7 +8,7 @@ import tomllib
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeGuard, cast
 
 from oracle2parquet.domain.config import (
     DEFAULT_BATCH_ROWS,
@@ -85,6 +85,18 @@ _DURATION_RE = re.compile(r"^(\d+)([dhms])$")
 _DURATION_UNITS: dict[str, str] = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
 
 
+def _is_strict_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_allowed_keys(
+    section: Mapping[str, Any], allowed: frozenset[str], context: str
+) -> None:
+    unknown = set(section.keys()) - allowed
+    if unknown:
+        raise ConfigurationError(f"unknown {context} config keys: {sorted(unknown)}")
+
+
 def _reject_embedded_credentials(node: Any) -> None:
     if isinstance(node, dict):
         for key, value in node.items():
@@ -98,29 +110,54 @@ def _reject_embedded_credentials(node: Any) -> None:
             _reject_embedded_credentials(item)
 
 
+def _parse_datetime_chunk_width(raw_width: Any) -> timedelta:
+    if _is_strict_int(raw_width):
+        return timedelta(seconds=raw_width)
+    if isinstance(raw_width, str):
+        match = _DURATION_RE.match(raw_width.strip().lower())
+        if match is None:
+            raise ConfigurationError(
+                f"invalid datetime chunk_width {raw_width!r}; expected e.g. '1d', '6h', '30m'"
+            )
+        amount = int(match.group(1))
+        unit = _DURATION_UNITS[match.group(2)]
+        return timedelta(**{unit: amount})
+    raise ConfigurationError(
+        "datetime chunk_width must be a duration string or integer seconds"
+    )
+
+
 def _parse_chunk_width(
     raw_width: Any, split_key_type: SplitKeyType | None
 ) -> int | timedelta | None:
     if raw_width is None:
         return None
     if split_key_type == "datetime":
-        if isinstance(raw_width, int) and not isinstance(raw_width, bool):
-            return timedelta(seconds=raw_width)
-        if isinstance(raw_width, str):
-            match = _DURATION_RE.match(raw_width.strip().lower())
-            if match is None:
-                raise ConfigurationError(
-                    f"invalid datetime chunk_width {raw_width!r}; expected e.g. '1d', '6h', '30m'"
-                )
-            amount = int(match.group(1))
-            unit = _DURATION_UNITS[match.group(2)]
-            return timedelta(**{unit: amount})
-        raise ConfigurationError(
-            "datetime chunk_width must be a duration string or integer seconds"
-        )
-    if isinstance(raw_width, int) and not isinstance(raw_width, bool):
+        return _parse_datetime_chunk_width(raw_width)
+    if _is_strict_int(raw_width):
         return raw_width
     raise ConfigurationError("int chunk_width must be an integer")
+
+
+def _parse_datetime_boundary(raw_value: Any, field_name: str) -> datetime:
+    if isinstance(raw_value, datetime):
+        parsed_dt = raw_value
+    elif isinstance(raw_value, date):
+        return datetime(raw_value.year, raw_value.month, raw_value.day)
+    elif isinstance(raw_value, str):
+        try:
+            parsed_dt = datetime.fromisoformat(raw_value.strip())
+        except ValueError as exc:
+            raise ConfigurationError(
+                f"invalid ISO-8601 datetime for {field_name}: {raw_value!r}"
+            ) from exc
+    else:
+        raise ConfigurationError(
+            f"datetime {field_name} must be a date, datetime, or ISO-8601 string"
+        )
+    if parsed_dt.tzinfo is not None:
+        raise ConfigurationError(f"datetime {field_name} must not include a timezone")
+    return parsed_dt
 
 
 def _parse_range_boundary(
@@ -129,38 +166,18 @@ def _parse_range_boundary(
     if raw_value is None:
         return None
     if split_key_type == "int":
-        if isinstance(raw_value, int) and not isinstance(raw_value, bool):
+        if _is_strict_int(raw_value):
             return raw_value
         raise ConfigurationError(f"int {field_name} must be an integer")
     if split_key_type == "datetime":
-        if isinstance(raw_value, datetime):
-            if raw_value.tzinfo is not None:
-                raise ConfigurationError(f"datetime {field_name} must not include a timezone")
-            return raw_value
-        if isinstance(raw_value, date):
-            return datetime(raw_value.year, raw_value.month, raw_value.day)
-        if isinstance(raw_value, str):
-            try:
-                parsed_dt = datetime.fromisoformat(raw_value.strip())
-            except ValueError as exc:
-                raise ConfigurationError(
-                    f"invalid ISO-8601 datetime for {field_name}: {raw_value!r}"
-                ) from exc
-            if parsed_dt.tzinfo is not None:
-                raise ConfigurationError(f"datetime {field_name} must not include a timezone")
-            return parsed_dt
-        raise ConfigurationError(
-            f"datetime {field_name} must be a date, datetime, or ISO-8601 string"
-        )
+        return _parse_datetime_boundary(raw_value, field_name)
     return raw_value
 
 
 def _parse_table_entry(entry: Any) -> TableConfig:
     if not isinstance(entry, dict):
         raise ConfigurationError("each [[tables]] entry must be a TOML table")
-    unknown = set(entry.keys()) - _ALLOWED_TABLE_KEYS
-    if unknown:
-        raise ConfigurationError(f"unknown table config keys: {sorted(unknown)}")
+    _validate_allowed_keys(entry, _ALLOWED_TABLE_KEYS, "table")
     owner = entry.get("owner")
     table_name = entry.get("table_name")
     if not isinstance(owner, str) or not isinstance(table_name, str):
@@ -207,10 +224,51 @@ def _parse_log_level(raw: Any) -> LogLevel:
 def _parse_global_section(raw_global: Any) -> dict[str, Any]:
     if not isinstance(raw_global, dict):
         raise ConfigurationError("[global] section must be a TOML table")
-    unknown = set(raw_global.keys()) - _ALLOWED_GLOBAL_KEYS
-    if unknown:
-        raise ConfigurationError(f"unknown [global] config keys: {sorted(unknown)}")
+    _validate_allowed_keys(raw_global, _ALLOWED_GLOBAL_KEYS, "[global]")
     return raw_global
+
+
+def _load_toml_dict(config_path: Path) -> dict[str, Any]:
+    try:
+        raw_bytes = config_path.read_bytes()
+    except OSError as exc:
+        raise ConfigurationError(f"failed to read config file {config_path}: {exc}") from exc
+
+    try:
+        return tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigurationError(f"invalid TOML in {config_path}: {exc}") from exc
+
+
+def _build_app_config(
+    global_cfg: Mapping[str, Any], tables: tuple[TableConfig, ...]
+) -> AppConfig:
+    log_file_raw = global_cfg.get("log_file")
+    if log_file_raw is not None and not isinstance(log_file_raw, str):
+        raise ConfigurationError("log_file must be a path string")
+    log_file = Path(log_file_raw) if isinstance(log_file_raw, str) else None
+
+    return AppConfig(
+        output_dir=Path(global_cfg.get("output_dir", DEFAULT_OUTPUT_DIR)),
+        state_db_path=Path(global_cfg.get("state_db_path", DEFAULT_STATE_DB_PATH)),
+        parallelism=global_cfg.get("parallelism", 1),
+        fetch_size=global_cfg.get("fetch_size", DEFAULT_FETCH_SIZE),
+        batch_rows=global_cfg.get("batch_rows", DEFAULT_BATCH_ROWS),
+        max_batch_bytes=global_cfg.get("max_batch_bytes", DEFAULT_MAX_BATCH_BYTES),
+        max_part_bytes=global_cfg.get("max_part_bytes", DEFAULT_MAX_PART_BYTES),
+        max_part_rows=global_cfg.get("max_part_rows", DEFAULT_MAX_PART_ROWS),
+        disk_free_threshold_bytes=global_cfg.get(
+            "disk_free_threshold_bytes", DEFAULT_DISK_FREE_THRESHOLD_BYTES
+        ),
+        max_chunks=global_cfg.get("max_chunks", DEFAULT_MAX_CHUNKS),
+        max_retries=global_cfg.get("max_retries", DEFAULT_MAX_RETRIES),
+        retry_backoff_seconds=float(
+            global_cfg.get("retry_backoff_seconds", DEFAULT_RETRY_BACKOFF_SECONDS)
+        ),
+        log_level=_parse_log_level(global_cfg.get("log_level", "INFO")),
+        log_file=log_file,
+        tables=tables,
+    )
 
 
 class TomlConfigLoader(ConfigLoaderPort):
@@ -221,54 +279,17 @@ class TomlConfigLoader(ConfigLoaderPort):
 
     def load_app_config(self, config_path: Path) -> AppConfig:
         """Read, validate, and build AppConfig from a TOML file."""
-        try:
-            raw_bytes = config_path.read_bytes()
-        except OSError as exc:
-            raise ConfigurationError(f"failed to read config file {config_path}: {exc}") from exc
-
-        try:
-            parsed = tomllib.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-            raise ConfigurationError(f"invalid TOML in {config_path}: {exc}") from exc
-
+        parsed = _load_toml_dict(config_path)
         _reject_embedded_credentials(parsed)
+        _validate_allowed_keys(parsed, _ALLOWED_TOP_KEYS, "top-level")
 
-        unknown_top = set(parsed.keys()) - _ALLOWED_TOP_KEYS
-        if unknown_top:
-            raise ConfigurationError(f"unknown top-level config keys: {sorted(unknown_top)}")
-
-        g = _parse_global_section(parsed.get("global", {}))
+        global_cfg = _parse_global_section(parsed.get("global", {}))
         raw_tables = parsed.get("tables", [])
         if not isinstance(raw_tables, list):
             raise ConfigurationError("'tables' must be an array of tables ([[tables]])")
 
         tables = tuple(_parse_table_entry(entry) for entry in raw_tables)
-        log_file_raw = g.get("log_file")
-        log_file = Path(log_file_raw) if isinstance(log_file_raw, str) else None
-        if log_file_raw is not None and not isinstance(log_file_raw, str):
-            raise ConfigurationError("log_file must be a path string")
-
-        return AppConfig(
-            output_dir=Path(g.get("output_dir", DEFAULT_OUTPUT_DIR)),
-            state_db_path=Path(g.get("state_db_path", DEFAULT_STATE_DB_PATH)),
-            parallelism=g.get("parallelism", 1),
-            fetch_size=g.get("fetch_size", DEFAULT_FETCH_SIZE),
-            batch_rows=g.get("batch_rows", DEFAULT_BATCH_ROWS),
-            max_batch_bytes=g.get("max_batch_bytes", DEFAULT_MAX_BATCH_BYTES),
-            max_part_bytes=g.get("max_part_bytes", DEFAULT_MAX_PART_BYTES),
-            max_part_rows=g.get("max_part_rows", DEFAULT_MAX_PART_ROWS),
-            disk_free_threshold_bytes=g.get(
-                "disk_free_threshold_bytes", DEFAULT_DISK_FREE_THRESHOLD_BYTES
-            ),
-            max_chunks=g.get("max_chunks", DEFAULT_MAX_CHUNKS),
-            max_retries=g.get("max_retries", DEFAULT_MAX_RETRIES),
-            retry_backoff_seconds=float(
-                g.get("retry_backoff_seconds", DEFAULT_RETRY_BACKOFF_SECONDS)
-            ),
-            log_level=_parse_log_level(g.get("log_level", "INFO")),
-            log_file=log_file,
-            tables=tables,
-        )
+        return _build_app_config(global_cfg, tables)
 
     def load_credentials(self) -> OracleCredentials:
         """Load ORACLE_USER, ORACLE_PASSWORD, and ORACLE_DSN from environment variables."""

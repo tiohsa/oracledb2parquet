@@ -20,12 +20,21 @@ _LEVEL_MAP: dict[str, int] = {
 }
 
 
-def redact_secrets(text: str, secrets: Iterable[str]) -> str:
-    """Replace all non-empty secret values in *text* with [REDACTED]."""
+def _normalize_secrets(secrets: Iterable[str]) -> tuple[str, ...]:
+    """Deduplicate non-empty secrets and sort longest-first to prevent partial redaction."""
+    return tuple(sorted({s for s in secrets if s}, key=len, reverse=True))
+
+
+def _apply_redaction(text: str, ordered_secrets: Iterable[str]) -> str:
     sanitized = text
-    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+    for secret in ordered_secrets:
         sanitized = sanitized.replace(secret, REDACTED)
     return sanitized
+
+
+def redact_secrets(text: str, secrets: Iterable[str]) -> str:
+    """Replace all non-empty secret values in *text* with [REDACTED]."""
+    return _apply_redaction(text, _normalize_secrets(secrets))
 
 
 class SecretRedactingFormatter(logging.Formatter):
@@ -38,11 +47,11 @@ class SecretRedactingFormatter(logging.Formatter):
             fmt="%(asctime)sZ %(levelname)s %(name)s %(message)s",
             datefmt="%Y-%m-%dT%H:%M:%S",
         )
-        self._secrets = tuple(sorted({s for s in secrets if s}, key=len, reverse=True))
+        self._secrets = _normalize_secrets(secrets)
 
     def format(self, record: logging.LogRecord) -> str:
         rendered = super().format(record)
-        return redact_secrets(rendered, self._secrets)
+        return _apply_redaction(rendered, self._secrets)
 
 
 def configure_logging(

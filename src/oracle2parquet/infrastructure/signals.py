@@ -59,12 +59,8 @@ class StopCoordinator:
     ) -> None:
         """Set stop event, preserving disk_guard > signal priority."""
         with self._lock:
-            if reason == "disk_guard":
-                self._reason = "disk_guard"
-                if message is not None:
-                    self._error_message = message
-            elif self._reason == "none":
-                self._reason = "signal"
+            if reason == "disk_guard" or self._reason == "none":
+                self._reason = reason
                 if message is not None:
                     self._error_message = message
             self._stop_event.set()

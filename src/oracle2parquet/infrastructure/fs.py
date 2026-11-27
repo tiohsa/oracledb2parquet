@@ -25,23 +25,23 @@ def get_free_bytes(path: Path) -> int:
     return int(stat.f_bavail * stat.f_frsize)
 
 
-def fsync_file(path: Path) -> None:
-    """Flush file data and metadata to durable storage."""
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def fsync_dir(path: Path) -> None:
-    """Flush directory entry updates to durable storage."""
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+def _fsync_path(path: Path, flags: int) -> None:
     fd = os.open(path, flags)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def fsync_file(path: Path) -> None:
+    """Flush file data and metadata to durable storage."""
+    _fsync_path(path, os.O_RDONLY)
+
+
+def fsync_dir(path: Path) -> None:
+    """Flush directory entry updates to durable storage."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    _fsync_path(path, flags)
 
 
 def atomic_replace(src: Path, dst: Path) -> None:
