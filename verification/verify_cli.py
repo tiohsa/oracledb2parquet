@@ -75,7 +75,7 @@ def main() -> int:
         ("mypy-strict", [py, "-m", "mypy", "src", "tests", "verification"]),
         ("import-linter", [py, "-m", "importlinter.cli", "lint-imports"]),
         ("ast-and-suppression-guardrails", [py, "verification/check_guardrails.py"]),
-        ("pytest-suite", [py, "-m", "pytest"]),
+        ("pytest-suite", [py, "-m", "pytest", "--cov=oracle2parquet", "--cov-report=term-missing"]),
         ("cli-smoke", [py, "-m", "oracle2parquet.adapters.inbound.cli", "--version"]),
     ]
 
