@@ -125,97 +125,155 @@ def _recreate_table(conn: oracledb.Connection, table_name: str, ddl: str) -> Non
         cur.execute(f"GRANT SELECT ON E2E_APP.{table_name} TO E2E_READER")
 
 
+_TABLE_DDLS: tuple[tuple[str, str], ...] = (
+    (
+        "ORDERS",
+        """
+        CREATE TABLE E2E_APP.ORDERS (
+            ID NUMBER(18, 0),
+            AMOUNT NUMBER(12, 2) NOT NULL,
+            QTY INTEGER NOT NULL,
+            CREATED_AT DATE NOT NULL,
+            UPDATED_TS TIMESTAMP(6) NOT NULL,
+            STATUS VARCHAR2(32) NOT NULL
+        )
+        """,
+    ),
+    (
+        "ITEMS",
+        """
+        CREATE TABLE E2E_APP.ITEMS (
+            ITEM_ID NUMBER(10, 0) NOT NULL,
+            NAME NVARCHAR2(64) NOT NULL
+        )
+        """,
+    ),
+    (
+        "EMPTY_TBL",
+        "CREATE TABLE E2E_APP.EMPTY_TBL (ID NUMBER(10, 0) NOT NULL, NOTE VARCHAR2(20))",
+    ),
+    (
+        "BAD_CLOB",
+        "CREATE TABLE E2E_APP.BAD_CLOB (ID NUMBER(10, 0) NOT NULL, PAYLOAD CLOB)",
+    ),
+    (
+        "TYPES_TBL",
+        """
+        CREATE TABLE E2E_APP.TYPES_TBL (
+            ID NUMBER(10, 0) NOT NULL,
+            BIG_NUM NUMBER(38, 0) NOT NULL,
+            CODE CHAR(8) NOT NULL,
+            NCODE NCHAR(8) NOT NULL,
+            TS3 TIMESTAMP(3) NOT NULL,
+            OPT_TXT VARCHAR2(16)
+        )
+        """,
+    ),
+    (
+        "ALL_NULL_TBL",
+        """
+        CREATE TABLE E2E_APP.ALL_NULL_TBL (
+            ID NUMBER(10, 0),
+            VAL VARCHAR2(16) NOT NULL
+        )
+        """,
+    ),
+    (
+        "BULK_TBL",
+        """
+        CREATE TABLE E2E_APP.BULK_TBL (
+            ID NUMBER(10, 0) NOT NULL,
+            PAYLOAD VARCHAR2(64) NOT NULL
+        )
+        """,
+    ),
+    (
+        "BAD_UNBOUNDED_NUM",
+        "CREATE TABLE E2E_APP.BAD_UNBOUNDED_NUM (ID NUMBER(10, 0) NOT NULL, VAL NUMBER)",
+    ),
+    (
+        "BAD_TS9",
+        "CREATE TABLE E2E_APP.BAD_TS9 (ID NUMBER(10, 0) NOT NULL, TS TIMESTAMP(9))",
+    ),
+    (
+        "BAD_TS_TZ",
+        """
+        CREATE TABLE E2E_APP.BAD_TS_TZ (
+            ID NUMBER(10, 0) NOT NULL,
+            TS TIMESTAMP(6) WITH TIME ZONE
+        )
+        """,
+    ),
+    (
+        "BOUNDARY_TBL",
+        """
+        CREATE TABLE E2E_APP.BOUNDARY_TBL (
+            ID NUMBER(18, 0) NOT NULL,
+            NUM19 NUMBER(19, 0) NOT NULL,
+            FRAC38 NUMBER(38, 38) NOT NULL,
+            TS0 TIMESTAMP(0) NOT NULL,
+            BOUND_DT DATE NOT NULL
+        )
+        """,
+    ),
+    (
+        "SPARSE_TBL",
+        """
+        CREATE TABLE E2E_APP.SPARSE_TBL (
+            ID NUMBER(10, 0) NOT NULL,
+            VAL VARCHAR2(16) NOT NULL
+        )
+        """,
+    ),
+    (
+        "BAD_BC_DATE",
+        "CREATE TABLE E2E_APP.BAD_BC_DATE (ID NUMBER(10, 0) NOT NULL, DT DATE NOT NULL)",
+    ),
+    (
+        "BAD_BLOB",
+        "CREATE TABLE E2E_APP.BAD_BLOB (ID NUMBER(10, 0) NOT NULL, PAYLOAD BLOB)",
+    ),
+    (
+        "BAD_NCLOB",
+        "CREATE TABLE E2E_APP.BAD_NCLOB (ID NUMBER(10, 0) NOT NULL, PAYLOAD NCLOB)",
+    ),
+    (
+        "BAD_BIN_FLOAT",
+        "CREATE TABLE E2E_APP.BAD_BIN_FLOAT (ID NUMBER(10, 0) NOT NULL, VAL BINARY_FLOAT)",
+    ),
+    (
+        "BAD_BIN_DOUBLE",
+        "CREATE TABLE E2E_APP.BAD_BIN_DOUBLE (ID NUMBER(10, 0) NOT NULL, VAL BINARY_DOUBLE)",
+    ),
+    (
+        "BAD_RAW",
+        "CREATE TABLE E2E_APP.BAD_RAW (ID NUMBER(10, 0) NOT NULL, VAL RAW(16))",
+    ),
+    (
+        "BAD_INTERVAL",
+        """
+        CREATE TABLE E2E_APP.BAD_INTERVAL (
+            ID NUMBER(10, 0) NOT NULL,
+            VAL INTERVAL DAY TO SECOND
+        )
+        """,
+    ),
+    (
+        "BAD_NEG_SCALE",
+        "CREATE TABLE E2E_APP.BAD_NEG_SCALE (ID NUMBER(10, 0) NOT NULL, VAL NUMBER(10, -1))",
+    ),
+    (
+        "BAD_SCALE_GT_PREC",
+        "CREATE TABLE E2E_APP.BAD_SCALE_GT_PREC (ID NUMBER(10, 0) NOT NULL, VAL NUMBER(5, 6))",
+    ),
+)
+
+
 def _seed_tables(dsn: str, system_password: str, reader_password: str) -> None:
     with oracledb.connect(user="SYSTEM", password=system_password, dsn=dsn) as conn:
         _ensure_users(conn, reader_password)
-        _recreate_table(
-            conn,
-            "ORDERS",
-            """
-            CREATE TABLE E2E_APP.ORDERS (
-                ID NUMBER(18, 0),
-                AMOUNT NUMBER(12, 2) NOT NULL,
-                QTY INTEGER NOT NULL,
-                CREATED_AT DATE NOT NULL,
-                UPDATED_TS TIMESTAMP(6) NOT NULL,
-                STATUS VARCHAR2(32) NOT NULL
-            )
-            """,
-        )
-        _recreate_table(
-            conn,
-            "ITEMS",
-            """
-            CREATE TABLE E2E_APP.ITEMS (
-                ITEM_ID NUMBER(10, 0) NOT NULL,
-                NAME NVARCHAR2(64) NOT NULL
-            )
-            """,
-        )
-        _recreate_table(
-            conn,
-            "EMPTY_TBL",
-            "CREATE TABLE E2E_APP.EMPTY_TBL (ID NUMBER(10, 0) NOT NULL, NOTE VARCHAR2(20))",
-        )
-        _recreate_table(
-            conn,
-            "BAD_CLOB",
-            "CREATE TABLE E2E_APP.BAD_CLOB (ID NUMBER(10, 0) NOT NULL, PAYLOAD CLOB)",
-        )
-        _recreate_table(
-            conn,
-            "TYPES_TBL",
-            """
-            CREATE TABLE E2E_APP.TYPES_TBL (
-                ID NUMBER(10, 0) NOT NULL,
-                BIG_NUM NUMBER(38, 0) NOT NULL,
-                CODE CHAR(8) NOT NULL,
-                NCODE NCHAR(8) NOT NULL,
-                TS3 TIMESTAMP(3) NOT NULL,
-                OPT_TXT VARCHAR2(16)
-            )
-            """,
-        )
-        _recreate_table(
-            conn,
-            "ALL_NULL_TBL",
-            """
-            CREATE TABLE E2E_APP.ALL_NULL_TBL (
-                ID NUMBER(10, 0),
-                VAL VARCHAR2(16) NOT NULL
-            )
-            """,
-        )
-        _recreate_table(
-            conn,
-            "BULK_TBL",
-            """
-            CREATE TABLE E2E_APP.BULK_TBL (
-                ID NUMBER(10, 0) NOT NULL,
-                PAYLOAD VARCHAR2(64) NOT NULL
-            )
-            """,
-        )
-        _recreate_table(
-            conn,
-            "BAD_UNBOUNDED_NUM",
-            "CREATE TABLE E2E_APP.BAD_UNBOUNDED_NUM (ID NUMBER(10, 0) NOT NULL, VAL NUMBER)",
-        )
-        _recreate_table(
-            conn,
-            "BAD_TS9",
-            "CREATE TABLE E2E_APP.BAD_TS9 (ID NUMBER(10, 0) NOT NULL, TS TIMESTAMP(9))",
-        )
-        _recreate_table(
-            conn,
-            "BAD_TS_TZ",
-            """
-            CREATE TABLE E2E_APP.BAD_TS_TZ (
-                ID NUMBER(10, 0) NOT NULL,
-                TS TIMESTAMP(6) WITH TIME ZONE
-            )
-            """,
-        )
+        for table_name, ddl in _TABLE_DDLS:
+            _recreate_table(conn, table_name, ddl)
         with conn.cursor() as cur:
             cur.setinputsizes(
                 None, None, None, oracledb.DB_TYPE_DATE, oracledb.DB_TYPE_TIMESTAMP, None
@@ -296,6 +354,49 @@ def _seed_tables(dsn: str, system_password: str, reader_password: str) -> None:
                 FROM DUAL
                 CONNECT BY LEVEL <= 25000
                 """
+            )
+            cur.setinputsizes(
+                None, None, None, oracledb.DB_TYPE_TIMESTAMP, oracledb.DB_TYPE_DATE
+            )
+            cur.executemany(
+                "INSERT INTO E2E_APP.BOUNDARY_TBL VALUES (:1, :2, :3, :4, :5)",
+                [
+                    (
+                        -999_999_999_999_999_999,
+                        -1_000_000_000_000_000_000,
+                        Decimal("-0.12345678901234567890123456789012345678"),
+                        datetime(1, 1, 1, 0, 0, 0),
+                        datetime(1, 1, 1, 0, 0, 0),
+                    ),
+                    (
+                        999_999_999_999_999_999,
+                        1_000_000_000_000_000_000,
+                        Decimal("0." + "1" * 38),
+                        datetime(9999, 12, 31, 23, 59, 59),
+                        datetime(9999, 12, 31, 23, 59, 59),
+                    ),
+                    (
+                        0,
+                        0,
+                        Decimal("0"),
+                        datetime(2026, 1, 1, 0, 0, 0),
+                        datetime(2026, 1, 1, 0, 0, 0),
+                    ),
+                    (
+                        1,
+                        42,
+                        Decimal("0.5"),
+                        datetime(2026, 1, 1, 23, 59, 59),
+                        datetime(2026, 1, 1, 23, 59, 59),
+                    ),
+                ],
+            )
+            cur.executemany(
+                "INSERT INTO E2E_APP.SPARSE_TBL VALUES (:1, :2)",
+                [(1, "first"), (2, "second"), (25, "last")],
+            )
+            cur.execute(
+                "INSERT INTO E2E_APP.BAD_BC_DATE VALUES (1, TO_DATE('-0001-01-01', 'SYYYY-MM-DD'))"
             )
         conn.commit()
 

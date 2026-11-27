@@ -15,6 +15,8 @@ import pyarrow.parquet as pq
 
 from oracle2parquet.adapters.inbound.cli import CliRuntime, main
 from oracle2parquet.adapters.outbound.config_loader import TomlConfigLoader
+from oracle2parquet.adapters.outbound.sqlite_state_repository import SqliteStateRepository
+from oracle2parquet.domain.schema import TableIdentifier
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +136,8 @@ async def _run_cli_and_signal_async(
     oracle_env: OracleE2EEnv,
     watch_dir: Path,
     sig: int,
+    *,
+    wait_for_parquet: bool = False,
 ) -> int:
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -147,17 +151,20 @@ async def _run_cli_and_signal_async(
     deadline = time.monotonic() + 30.0
     staging_dir = watch_dir / ".staging"
     while time.monotonic() < deadline:
-        if staging_dir.exists():
+        ready = (
+            any(watch_dir.glob("*.parquet")) if wait_for_parquet else staging_dir.exists()
+        )
+        if ready:
             os.kill(proc.pid, sig)
             return await proc.wait()
         if proc.returncode is not None:
             raise RuntimeError(
-                f"CLI exited with code {proc.returncode} before {staging_dir} appeared"
+                f"CLI exited with code {proc.returncode} before {watch_dir} became ready"
             )
         await asyncio.sleep(0.05)
     proc.kill()
     await proc.wait()
-    raise TimeoutError(f"{staging_dir} did not appear within 30s")
+    raise TimeoutError(f"{watch_dir} did not become ready within 30s")
 
 
 def run_cli_and_signal(
@@ -165,9 +172,15 @@ def run_cli_and_signal(
     oracle_env: OracleE2EEnv,
     watch_dir: Path,
     sig: int,
+    *,
+    wait_for_parquet: bool = False,
 ) -> int:
-    """Spawn CLI subprocess, wait for watch_dir/.staging, send signal, and return exit code."""
-    return asyncio.run(_run_cli_and_signal_async(args, oracle_env, watch_dir, sig))
+    """Spawn CLI subprocess, wait for watch_dir readiness, send signal, and return exit code."""
+    return asyncio.run(
+        _run_cli_and_signal_async(
+            args, oracle_env, watch_dir, sig, wait_for_parquet=wait_for_parquet
+        )
+    )
 
 
 def read_table_parquet_rows(
@@ -218,3 +231,12 @@ def read_ready_jsonl(output_dir: Path) -> list[dict[str, Any]]:
 def file_mode_bits(path: Path) -> int:
     """Return POSIX permission mode bits (0o777 mask) for a file."""
     return path.stat().st_mode & 0o777
+
+
+def read_sqlite_chunk_statuses(
+    state_db: Path, owner: str, table_name: str
+) -> dict[str, tuple[str, int]]:
+    """Return {chunk_id: (status, row_count)} from SQLite state DB."""
+    with SqliteStateRepository(state_db) as repo:
+        chunks = repo.list_chunks(TableIdentifier(owner, table_name))
+        return {c.chunk.chunk_id: (c.status, c.row_count) for c in chunks}

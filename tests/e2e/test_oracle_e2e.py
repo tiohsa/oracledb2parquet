@@ -14,8 +14,11 @@ from oracle2parquet.domain.schema import TableIdentifier
 from tests.e2e.helpers import (
     E2EGlobalOptions,
     OracleE2EEnv,
+    file_mode_bits,
     read_manifest,
+    read_sqlite_chunk_statuses,
     read_table_parquet_rows,
+    run_cli_subprocess,
     run_cli_with_env,
     write_e2e_config,
 )
@@ -36,9 +39,14 @@ def test_e2e_validate_passes_and_rejects_unsupported_clob(
         tmp_path / "bad",
         '[[tables]]\nowner = "E2E_APP"\ntable_name = "BAD_CLOB"\nmode = "full"\n',
     )
+    ok_rc, _, _ = run_cli_subprocess(["--config", str(ok_cfg), "--validate"], oracle_e2e_env)
+    bad_rc, bad_out, bad_err = run_cli_subprocess(
+        ["--config", str(bad_cfg), "--validate"], oracle_e2e_env
+    )
 
-    assert run_cli_with_env(["--config", str(ok_cfg), "--validate"], oracle_e2e_env) == EXIT_OK
-    assert run_cli_with_env(["--config", str(bad_cfg), "--validate"], oracle_e2e_env) == EXIT_ERROR
+    assert ok_rc == EXIT_OK
+    assert bad_rc == EXIT_ERROR
+    assert "unsupported Oracle type" in (bad_out + bad_err)
 
 
 @pytest.mark.e2e
@@ -118,13 +126,20 @@ def test_e2e_evacuate_resume_and_config_hash_guard(
     tmp_path: Path, oracle_e2e_env: OracleE2EEnv
 ) -> None:
     cfg = write_e2e_config(tmp_path, ORDERS_TOML)
-    assert run_cli_with_env(["--config", str(cfg)], oracle_e2e_env) == EXIT_OK
-    for parquet_file in (tmp_path / "output" / "E2E_APP.ORDERS").glob("*.parquet"):
+    first_rc = run_cli_with_env(["--config", str(cfg)], oracle_e2e_env)
+    orders_dir = tmp_path / "output" / "E2E_APP.ORDERS"
+    for parquet_file in orders_dir.glob("*.parquet"):
         parquet_file.unlink()
 
-    assert run_cli_with_env(["--config", str(cfg)], oracle_e2e_env) == EXIT_OK
+    resume_rc = run_cli_with_env(["--config", str(cfg)], oracle_e2e_env)
+    recreated = list(orders_dir.glob("*.parquet"))
     changed = write_e2e_config(tmp_path, ORDERS_TOML.replace("chunk_width = 10", "chunk_width = 5"))
-    assert run_cli_with_env(["--config", str(changed)], oracle_e2e_env) == EXIT_ERROR
+    hash_rc, hash_out, hash_err = run_cli_subprocess(["--config", str(changed)], oracle_e2e_env)
+
+    assert (first_rc, resume_rc) == (EXIT_OK, EXIT_OK)
+    assert recreated == []
+    assert hash_rc == EXIT_ERROR
+    assert "config hash mismatch" in (hash_out + hash_err)
 
 
 @pytest.mark.e2e
@@ -136,10 +151,37 @@ def test_e2e_reset_table_isolates_target_table(
     reset_code = run_cli_with_env(
         ["--config", str(cfg), "--reset-table", "E2E_APP.ORDERS"], oracle_e2e_env
     )
+    manifests_dir = tmp_path / "output" / "_manifests" / "tables"
+    reextract_code = run_cli_with_env(
+        ["--config", str(cfg), "--table", "E2E_APP.ORDERS", "--verify-count"], oracle_e2e_env
+    )
+    _, _, rows = read_table_parquet_rows(tmp_path / "output", "E2E_APP", "ORDERS")
 
-    assert (extract_code, reset_code) == (EXIT_OK, EXIT_OK)
+    assert (extract_code, reset_code, reextract_code) == (EXIT_OK, EXIT_OK, EXIT_OK)
+    assert (manifests_dir / "E2E_APP_ITEMS.json").exists()
+    assert (manifests_dir / "E2E_APP_ORDERS.json").exists()
+    assert len(rows) == 4
+
+
+@pytest.mark.e2e
+def test_e2e_reset_table_clears_manifest_ready_and_sqlite(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    cfg = write_e2e_config(tmp_path, f"{ORDERS_TOML}\n{ITEMS_TOML}")
+    run_cli_with_env(["--config", str(cfg)], oracle_e2e_env)
+    reset_code = run_cli_with_env(
+        ["--config", str(cfg), "--reset-table", "E2E_APP.ORDERS"], oracle_e2e_env
+    )
+    manifests_dir = tmp_path / "output" / "_manifests" / "tables"
+    with SqliteStateRepository(tmp_path / "state.db") as state_repo:
+        orders_run = state_repo.get_table_run(TableIdentifier("E2E_APP", "ORDERS"))
+        items_run = state_repo.get_table_run(TableIdentifier("E2E_APP", "ITEMS"))
+
+    assert reset_code == EXIT_OK
     assert not (tmp_path / "output" / "E2E_APP.ORDERS").exists()
-    assert (tmp_path / "output" / "_manifests" / "tables" / "E2E_APP_ITEMS.json").exists()
+    assert not (manifests_dir / "E2E_APP_ORDERS.json").exists()
+    assert not (manifests_dir / "E2E_APP_ORDERS.ready.jsonl").exists()
+    assert (orders_run is None, items_run is not None) == (True, True)
 
 
 @pytest.mark.e2e
@@ -153,6 +195,7 @@ def test_e2e_redacts_oracle_password_in_logs(tmp_path: Path, oracle_e2e_env: Ora
     log_text = log_file.read_text(encoding="utf-8")
 
     assert code == EXIT_OK
+    assert bool(log_text.strip())
     assert oracle_e2e_env.reader_password not in log_text
 
 
@@ -209,7 +252,22 @@ def test_e2e_all_null_split_key_generates_only_null_chunk(
 
 
 @pytest.mark.e2e
-@pytest.mark.parametrize("table_name", ["BAD_UNBOUNDED_NUM", "BAD_TS9", "BAD_TS_TZ"])
+@pytest.mark.parametrize(
+    "table_name",
+    [
+        "BAD_UNBOUNDED_NUM",
+        "BAD_TS9",
+        "BAD_TS_TZ",
+        "BAD_BLOB",
+        "BAD_NCLOB",
+        "BAD_BIN_FLOAT",
+        "BAD_BIN_DOUBLE",
+        "BAD_RAW",
+        "BAD_INTERVAL",
+        "BAD_NEG_SCALE",
+        "BAD_SCALE_GT_PREC",
+    ],
+)
 def test_e2e_validate_rejects_unsupported_oracle_types(
     tmp_path: Path, oracle_e2e_env: OracleE2EEnv, table_name: str
 ) -> None:
@@ -217,7 +275,11 @@ def test_e2e_validate_rejects_unsupported_oracle_types(
         tmp_path,
         f'[[tables]]\nowner = "E2E_APP"\ntable_name = "{table_name}"\nmode = "full"\n',
     )
-    assert run_cli_with_env(["--config", str(cfg), "--validate"], oracle_e2e_env) == EXIT_ERROR
+    rc, out, err = run_cli_subprocess(["--config", str(cfg), "--validate"], oracle_e2e_env)
+    msg = (out + err).lower()
+
+    assert rc == EXIT_ERROR
+    assert "unsupported" in msg or "unbounded" in msg
 
 
 @pytest.mark.e2e
@@ -230,7 +292,10 @@ def test_e2e_max_chunks_exceeded_returns_exit_error(
         'split_key = "ID"\nsplit_key_type = "int"\nchunk_width = 1\n',
         options=E2EGlobalOptions(max_chunks=5),
     )
-    assert run_cli_with_env(["--config", str(cfg)], oracle_e2e_env) == EXIT_ERROR
+    rc, out, err = run_cli_subprocess(["--config", str(cfg)], oracle_e2e_env)
+
+    assert rc == EXIT_ERROR
+    assert "max_chunks" in (out + err)
 
 
 @pytest.mark.e2e
@@ -264,4 +329,291 @@ def test_e2e_disk_space_guard_returns_exit_disk_full(
         ITEMS_TOML,
         options=E2EGlobalOptions(disk_free_threshold_bytes=10**16),
     )
-    assert run_cli_with_env(["--config", str(cfg)], oracle_e2e_env) == EXIT_DISK_FULL
+    rc, out, err = run_cli_subprocess(["--config", str(cfg)], oracle_e2e_env)
+
+    assert rc == EXIT_DISK_FULL
+    assert "free" in (out + err).lower() or "disk" in (out + err).lower()
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize(
+    ("range_line", "expected_ids"),
+    [
+        ("range_start = 5\n", [5, 15]),
+        ("range_end = 5\n", [1, 5]),
+        ("range_start = 5\nrange_end = 5\n", [5]),
+    ],
+)
+def test_e2e_chunked_int_range_bounds(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv, range_line: str, expected_ids: list[int]
+) -> None:
+    cfg = write_e2e_config(
+        tmp_path,
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "ORDERS"\nmode = "chunked"\n'
+        f'split_key = "ID"\nsplit_key_type = "int"\nchunk_width = 5\n{range_line}',
+    )
+    code = run_cli_with_env(["--config", str(cfg), "--verify-count"], oracle_e2e_env)
+    _, _, rows = read_table_parquet_rows(tmp_path / "output", "E2E_APP", "ORDERS")
+    manifest = read_manifest(tmp_path / "output", "E2E_APP", "ORDERS")
+
+    assert code == EXIT_OK
+    assert sorted(int(r["ID"]) for r in rows) == expected_ids
+    assert manifest["verification"]["db_count"] == len(expected_ids)
+
+
+@pytest.mark.e2e
+def test_e2e_inverted_range_returns_exit_error(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    cfg = write_e2e_config(
+        tmp_path,
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "ORDERS"\nmode = "chunked"\n'
+        'split_key = "ID"\nsplit_key_type = "int"\nchunk_width = 5\n'
+        "range_start = 10\nrange_end = 5\n",
+    )
+    rc, out, err = run_cli_subprocess(["--config", str(cfg)], oracle_e2e_env)
+
+    assert rc == EXIT_ERROR
+    assert "range_start" in (out + err)
+
+
+@pytest.mark.e2e
+def test_e2e_date_only_range_end_normalizes_to_midnight(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    cfg = write_e2e_config(
+        tmp_path,
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "ORDERS"\nmode = "chunked"\n'
+        'split_key = "CREATED_AT"\nsplit_key_type = "datetime"\nchunk_width = "1d"\n'
+        'range_start = "2026-01-01"\nrange_end = "2026-01-02"\n',
+    )
+    code = run_cli_with_env(["--config", str(cfg), "--verify-count"], oracle_e2e_env)
+    _, _, rows = read_table_parquet_rows(tmp_path / "output", "E2E_APP", "ORDERS")
+
+    assert code == EXIT_OK
+    assert [int(r["ID"]) for r in rows] == [1]
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize(
+    ("extra_toml", "expected_substr"),
+    [
+        (
+            '[[tables]]\nowner = "E2E_APP"\ntable_name = "ORDERS"\nmode = "chunked"\n'
+            'split_key = "CREATED_AT"\nsplit_key_type = "datetime"\nchunk_width = "1d"\n'
+            'range_start = "2026-01-01T00:00:00+09:00"\n',
+            "timezone",
+        ),
+        (
+            '[[tables]]\nowner = "E2E_APP"\ntable_name = "ORDERS"\nmode = "full"\n'
+            "range_start = 1\n",
+            "chunked mode",
+        ),
+    ],
+)
+def test_e2e_rejects_tz_aware_range_and_full_mode_range(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv, extra_toml: str, expected_substr: str
+) -> None:
+    cfg = write_e2e_config(tmp_path, extra_toml)
+    rc, out, err = run_cli_subprocess(["--config", str(cfg)], oracle_e2e_env)
+
+    assert rc == EXIT_ERROR
+    assert expected_substr in (out + err).lower()
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("chunk_width", ["12h", "30m", "3600s"])
+def test_e2e_datetime_chunk_width_units(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv, chunk_width: str
+) -> None:
+    cfg = write_e2e_config(
+        tmp_path,
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "ORDERS"\nmode = "chunked"\n'
+        f'split_key = "CREATED_AT"\nsplit_key_type = "datetime"\nchunk_width = "{chunk_width}"\n'
+        'range_start = "2026-01-01T00:00:00"\nrange_end = "2026-01-02T00:00:00"\n',
+        options=E2EGlobalOptions(max_chunks=100),
+    )
+    code = run_cli_with_env(["--config", str(cfg), "--verify-count"], oracle_e2e_env)
+    _, _, rows = read_table_parquet_rows(tmp_path / "output", "E2E_APP", "ORDERS")
+
+    assert code == EXIT_OK
+    assert [int(r["ID"]) for r in rows] == [1]
+
+
+@pytest.mark.e2e
+def test_e2e_max_chunks_boundary_exact_vs_plus_one(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    table_toml = (
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "ORDERS"\nmode = "chunked"\n'
+        'split_key = "ID"\nsplit_key_type = "int"\nchunk_width = 5\ninclude_null_chunk = false\n'
+    )
+    exact_cfg = write_e2e_config(
+        tmp_path / "exact", table_toml, options=E2EGlobalOptions(max_chunks=3)
+    )
+    over_cfg = write_e2e_config(
+        tmp_path / "over", table_toml, options=E2EGlobalOptions(max_chunks=2)
+    )
+    exact_rc = run_cli_with_env(["--config", str(exact_cfg), "--validate"], oracle_e2e_env)
+    over_rc, over_out, over_err = run_cli_subprocess(
+        ["--config", str(over_cfg), "--validate"], oracle_e2e_env
+    )
+
+    assert exact_rc == EXIT_OK
+    assert over_rc == EXIT_ERROR
+    assert "max_chunks" in (over_out + over_err)
+
+
+@pytest.mark.e2e
+def test_e2e_empty_table_chunked_and_all_null_without_null_chunk(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    empty_cfg = write_e2e_config(
+        tmp_path / "empty",
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "EMPTY_TBL"\nmode = "chunked"\n'
+        'split_key = "ID"\nsplit_key_type = "int"\nchunk_width = 10\n',
+    )
+    null_cfg = write_e2e_config(
+        tmp_path / "null",
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "ALL_NULL_TBL"\nmode = "chunked"\n'
+        'split_key = "ID"\nsplit_key_type = "int"\nchunk_width = 10\ninclude_null_chunk = false\n',
+    )
+    empty_rc = run_cli_with_env(["--config", str(empty_cfg), "--verify-count"], oracle_e2e_env)
+    null_rc = run_cli_with_env(["--config", str(null_cfg)], oracle_e2e_env)
+    empty_files, _, _ = read_table_parquet_rows(
+        tmp_path / "empty" / "output", "E2E_APP", "EMPTY_TBL"
+    )
+    null_files, _, _ = read_table_parquet_rows(
+        tmp_path / "null" / "output", "E2E_APP", "ALL_NULL_TBL"
+    )
+
+    assert (empty_rc, null_rc) == (EXIT_OK, EXIT_OK)
+    assert (empty_files, null_files) == ([], [])
+
+
+@pytest.mark.e2e
+def test_e2e_sparse_middle_empty_chunk_completes(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    cfg = write_e2e_config(
+        tmp_path,
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "SPARSE_TBL"\nmode = "chunked"\n'
+        'split_key = "ID"\nsplit_key_type = "int"\nchunk_width = 10\n',
+    )
+    code = run_cli_with_env(["--config", str(cfg), "--verify-count"], oracle_e2e_env)
+    files, _, rows = read_table_parquet_rows(tmp_path / "output", "E2E_APP", "SPARSE_TBL")
+    statuses = read_sqlite_chunk_statuses(tmp_path / "state.db", "E2E_APP", "SPARSE_TBL")
+
+    assert code == EXIT_OK
+    assert len(files) == 2
+    assert sorted(int(r["ID"]) for r in rows) == [1, 2, 25]
+    assert statuses == {
+        "c000001": ("completed", 2),
+        "c000002": ("completed", 0),
+        "c000003": ("completed", 1),
+    }
+
+
+@pytest.mark.e2e
+def test_e2e_boundary_types_and_dates_preserved(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    cfg = write_e2e_config(
+        tmp_path,
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "BOUNDARY_TBL"\nmode = "full"\n',
+    )
+    code = run_cli_with_env(["--config", str(cfg), "--verify-count"], oracle_e2e_env)
+    _, schema_types, rows = read_table_parquet_rows(
+        tmp_path / "output", "E2E_APP", "BOUNDARY_TBL"
+    )
+    by_id = {int(r["ID"]): r for r in rows}
+
+    assert code == EXIT_OK
+    assert schema_types == {
+        "ID": "int64",
+        "NUM19": "decimal128(19, 0)",
+        "FRAC38": "decimal128(38, 38)",
+        "TS0": "timestamp[us]",
+        "BOUND_DT": "timestamp[us]",
+    }
+    assert by_id[-999_999_999_999_999_999]["TS0"] == datetime(1, 1, 1, 0, 0, 0)
+    assert by_id[999_999_999_999_999_999]["BOUND_DT"] == datetime(9999, 12, 31, 23, 59, 59)
+    assert by_id[999_999_999_999_999_999]["FRAC38"] == Decimal("0." + "1" * 38)
+
+
+@pytest.mark.e2e
+def test_e2e_bc_date_rejected_with_exit_error(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    cfg = write_e2e_config(
+        tmp_path,
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "BAD_BC_DATE"\nmode = "full"\n',
+    )
+    rc, out, err = run_cli_subprocess(["--config", str(cfg)], oracle_e2e_env)
+    msg = (out + err).lower()
+
+    assert rc == EXIT_ERROR
+    assert "permanent" in msg or "year" in msg or "bc" in msg
+
+
+@pytest.mark.e2e
+def test_e2e_cli_version_and_multi_table_selection(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    ver_rc, ver_out, _ = run_cli_subprocess(["--version"], oracle_e2e_env)
+    cfg = write_e2e_config(
+        tmp_path,
+        f'{ORDERS_TOML}\n{ITEMS_TOML}\n[[tables]]\nowner = "E2E_APP"\n'
+        'table_name = "EMPTY_TBL"\nmode = "full"\n',
+    )
+    multi_rc = run_cli_with_env(
+        ["--config", str(cfg), "--table", "E2E_APP.ITEMS,E2E_APP.EMPTY_TBL"],
+        oracle_e2e_env,
+    )
+    bad_rc, bad_out, bad_err = run_cli_subprocess(
+        ["--config", str(cfg), "--table", "E2E_APP.MISSING"], oracle_e2e_env
+    )
+
+    assert (ver_rc, "0.1.0" in ver_out) == (EXIT_OK, True)
+    assert multi_rc == EXIT_OK
+    assert (tmp_path / "output" / "_manifests" / "tables" / "E2E_APP_EMPTY_TBL.json").exists()
+    assert not (tmp_path / "output" / "E2E_APP.ORDERS").exists()
+    assert (bad_rc, "not defined" in (bad_out + bad_err)) == (EXIT_ERROR, True)
+
+
+@pytest.mark.e2e
+def test_e2e_rejects_embedded_credentials_and_missing_oracle_table(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    cred_cfg = write_e2e_config(tmp_path / "cred", f'{ITEMS_TOML}password = "secret"\n')
+    ora_cfg = write_e2e_config(
+        tmp_path / "ora",
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "NO_SUCH_TABLE"\nmode = "full"\n',
+    )
+    cred_rc, cred_out, cred_err = run_cli_subprocess(["--config", str(cred_cfg)], oracle_e2e_env)
+    ora_rc, ora_out, ora_err = run_cli_subprocess(["--config", str(ora_cfg)], oracle_e2e_env)
+
+    assert cred_rc == EXIT_ERROR
+    assert any(k in (cred_out + cred_err).lower() for k in ("credential", "forbidden", "password"))
+    assert ora_rc == EXIT_ERROR
+    assert "ORA-00942" in (ora_out + ora_err) or "does not exist" in (ora_out + ora_err).lower()
+
+
+@pytest.mark.e2e
+def test_e2e_parallelism_four_and_out_of_range_plus_permissions(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    ok_cfg = write_e2e_config(
+        tmp_path / "ok", ITEMS_TOML, options=E2EGlobalOptions(parallelism=4)
+    )
+    bad_cfg = write_e2e_config(
+        tmp_path / "bad", ITEMS_TOML, options=E2EGlobalOptions(parallelism=5)
+    )
+    ok_rc = run_cli_with_env(["--config", str(ok_cfg)], oracle_e2e_env)
+    bad_rc, bad_out, bad_err = run_cli_subprocess(["--config", str(bad_cfg)], oracle_e2e_env)
+
+    assert ok_rc == EXIT_OK
+    assert file_mode_bits(tmp_path / "ok" / "state.db") == 0o600
+    assert file_mode_bits(tmp_path / "ok" / "output") == 0o750
+    assert bad_rc == EXIT_ERROR
+    assert "parallelism" in (bad_out + bad_err)
