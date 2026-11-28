@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -448,3 +449,54 @@ def test_keyboard_interrupt_maps_to_exit_signal(tmp_path: Path) -> None:
     )
     assert map_exception_to_exit_code(KeyboardInterrupt()) == EXIT_SIGNAL
     assert code == EXIT_SIGNAL
+
+
+def test_e2e_logs_table_and_total_elapsed_time_and_verify_count(tmp_path: Path) -> None:
+    log_file = tmp_path / "extract_timing.log"
+    cfg = _write_config(tmp_path, log_file=log_file)
+    code = main(["--config", str(cfg), "--verify-count"], runtime=_make_runtime(total_count=3))
+    log_text = log_file.read_text(encoding="utf-8")
+
+    assert code == EXIT_OK
+    assert "starting table APP.ORDERS" in log_text
+    assert re.search(
+        r"completed table APP\.ORDERS: rows=3 skipped=0 elapsed=\d+\.\d+s manifest=",
+        log_text,
+    )
+    assert "verify_count db_count=3 min_max_matched=True" in log_text
+    assert re.search(r"completed extraction: tables=1 elapsed=\d+\.\d+s", log_text)
+
+
+def test_e2e_debug_mode_emits_redacted_traceback_in_log_file(tmp_path: Path) -> None:
+    secret = "SuperSecret!Trace42"
+    loader = TomlConfigLoader(
+        env={"ORACLE_USER": "scott", "ORACLE_PASSWORD": secret, "ORACLE_DSN": "invalid:1521/orcl"}
+    )
+
+    class _SecretLeakingMonitor:
+        def ensure_free_space(self, path: Path, required_bytes: int) -> int:
+            _ = (path, required_bytes)
+            raise DiskSpaceExhaustedError(f"disk full near {secret}")
+
+    log_debug = tmp_path / "debug.log"
+    log_info = tmp_path / "info.log"
+    (tmp_path / "d").mkdir(exist_ok=True)
+    (tmp_path / "i").mkdir(exist_ok=True)
+    cfg_debug = _write_config(tmp_path / "d", log_file=log_debug)
+    cfg_info = _write_config(tmp_path / "i", log_file=log_info)
+
+    main(
+        ["--config", str(cfg_debug), "--validate", "--log-level", "DEBUG"],
+        runtime=CliRuntime(config_loader=loader, disk_monitor=_SecretLeakingMonitor()),
+    )
+    main(
+        ["--config", str(cfg_info), "--validate", "--log-level", "INFO"],
+        runtime=CliRuntime(config_loader=loader, disk_monitor=_SecretLeakingMonitor()),
+    )
+    debug_text = log_debug.read_text(encoding="utf-8")
+    info_text = log_info.read_text(encoding="utf-8")
+
+    assert "Traceback (most recent call last):" in debug_text
+    assert secret not in debug_text
+    assert "[REDACTED]" in debug_text
+    assert "Traceback (most recent call last):" not in info_text

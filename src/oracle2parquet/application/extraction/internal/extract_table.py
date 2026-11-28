@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -79,6 +82,22 @@ class ExtractTableDeps:
     backoff: BackoffPort
     stop_controller: StopControllerProtocol | None = None
     chunk_cleaner: ChunkCleanupProtocol | None = None
+    logger: logging.Logger | None = None
+
+
+@dataclass(slots=True)
+class _ProgressTracker:
+    """Thread-safe chunk completion counter for a single table extraction run."""
+
+    total: int
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _done: int = 0
+
+    def increment(self) -> int:
+        """Increment completed chunk count and return the new count."""
+        with self._lock:
+            self._done += 1
+            return self._done
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,15 +145,33 @@ class ExtractTableUseCase:
         states = self._deps.state_repo.list_chunks(table_id)
         skipped_count = sum(1 for state in states if state.status == "completed")
         pending_main, pending_null = self._partition_pending_chunks(states)
+        pending_count = len(pending_main) + len(pending_null)
+        tracker = _ProgressTracker(total=pending_count)
 
-        self._run_main_phase(request, pending_main)
+        self._log(
+            logging.INFO,
+            "starting extraction for %s: "
+            "total=%d pending=%d skipped=%d recovered=%d parallelism=%d",
+            table_id.qualified_name,
+            len(states),
+            pending_count,
+            skipped_count,
+            len(recovered),
+            request.parallelism,
+        )
+
+        self._run_main_phase(request, pending_main, tracker)
         for null_chunk in pending_null:
-            self._extract_chunk_with_retries(request, null_chunk)
+            self._extract_chunk_with_retries(request, null_chunk, tracker)
 
         self._raise_if_stopped()
         self._deps.state_repo.mark_table_completed(table_id)
         final_states = self._deps.state_repo.list_chunks(table_id)
         return self._build_output(table_id, final_states, skipped_count, recovered)
+
+    def _log(self, level: int, msg: str, *args: object) -> None:
+        if self._deps.logger is not None:
+            self._deps.logger.log(level, msg, *args)
 
     @staticmethod
     def _partition_pending_chunks(
@@ -152,23 +189,23 @@ class ExtractTableUseCase:
         return pending_main, pending_null
 
     def _run_main_phase(
-        self, request: ExtractTableInput, chunks: list[ChunkSpec]
+        self, request: ExtractTableInput, chunks: list[ChunkSpec], tracker: _ProgressTracker
     ) -> None:
         if not chunks:
             return
         if request.parallelism <= 1:
             for chunk in chunks:
-                self._extract_chunk_with_retries(request, chunk)
+                self._extract_chunk_with_retries(request, chunk, tracker)
             return
-        self._run_chunks_parallel(request, chunks)
+        self._run_chunks_parallel(request, chunks, tracker)
 
     def _run_chunks_parallel(
-        self, request: ExtractTableInput, chunks: list[ChunkSpec]
+        self, request: ExtractTableInput, chunks: list[ChunkSpec], tracker: _ProgressTracker
     ) -> None:
         first_error: Exception | None = None
         with ThreadPoolExecutor(max_workers=request.parallelism) as pool:
             futures: list[Future[None]] = [
-                pool.submit(self._extract_chunk_with_retries, request, chunk)
+                pool.submit(self._extract_chunk_with_retries, request, chunk, tracker)
                 for chunk in chunks
             ]
             for future in as_completed(futures):
@@ -179,21 +216,20 @@ class ExtractTableUseCase:
             self._raise_prioritized_error(first_error)
 
     def _extract_chunk_with_retries(
-        self, request: ExtractTableInput, chunk: ChunkSpec
+        self, request: ExtractTableInput, chunk: ChunkSpec, tracker: _ProgressTracker
     ) -> None:
         table_id = request.table.identifier
         for attempt in range(request.max_retries + 1):
-            self._raise_if_stopped()
-            self._check_disk_space(request)
-            if attempt > 0:
-                self._cleanup_single_chunk(request, chunk.chunk_id)
+            self._prepare_attempt(request, chunk.chunk_id, attempt)
             try:
-                self._run_single_attempt(request, chunk)
+                self._run_single_attempt(request, chunk, tracker)
                 return
             except DiskSpaceExhaustedError as exc:
+                self._log(logging.WARNING, "chunk %s stopped/aborted: %s", chunk.chunk_id, exc)
                 self._handle_disk_exhausted(request, chunk.chunk_id, exc)
                 raise
-            except ExtractionAbortedError:
+            except ExtractionAbortedError as exc:
+                self._log(logging.WARNING, "chunk %s stopped/aborted: %s", chunk.chunk_id, exc)
                 self._reset_chunk_to_pending(request, chunk.chunk_id)
                 self._raise_if_stopped()
                 raise
@@ -202,8 +238,28 @@ class ExtractTableUseCase:
                     continue
                 raise
             except Exception as exc:
+                self._log(logging.ERROR, "chunk %s failed: %s", chunk.chunk_id, exc)
                 self._deps.state_repo.mark_chunk_failed(table_id, chunk.chunk_id, str(exc))
                 raise
+
+    def _prepare_attempt(
+        self, request: ExtractTableInput, chunk_id: str, attempt: int
+    ) -> None:
+        self._log(
+            logging.DEBUG,
+            "starting chunk %s (attempt %d/%d)",
+            chunk_id,
+            attempt + 1,
+            request.max_retries + 1,
+        )
+        try:
+            self._raise_if_stopped()
+            self._check_disk_space(request)
+        except (DiskSpaceExhaustedError, ExtractionAbortedError) as exc:
+            self._log(logging.WARNING, "chunk %s stopped/aborted: %s", chunk_id, exc)
+            raise
+        if attempt > 0:
+            self._cleanup_single_chunk(request, chunk_id)
 
     def _handle_transient_error(
         self,
@@ -214,20 +270,33 @@ class ExtractTableUseCase:
     ) -> bool:
         table_id = request.table.identifier
         if self._is_stopped():
+            self._log(logging.WARNING, "chunk %s stopped/aborted: %s", chunk_id, exc)
             self._reset_chunk_to_pending(request, chunk_id)
             self._raise_if_stopped()
         self._cleanup_single_chunk(request, chunk_id)
         if attempt < request.max_retries:
+            delay = request.retry_backoff_seconds * (2**attempt)
+            self._log(
+                logging.WARNING,
+                "chunk %s transient error (attempt %d/%d), retrying in %.2fs: %s",
+                chunk_id,
+                attempt + 1,
+                request.max_retries + 1,
+                delay,
+                exc,
+            )
             self._deps.state_repo.mark_chunk_pending(table_id, chunk_id)
-            self._deps.backoff.sleep(request.retry_backoff_seconds * (2**attempt))
+            self._deps.backoff.sleep(delay)
             return True
+        self._log(logging.ERROR, "chunk %s failed: %s", chunk_id, exc)
         self._deps.state_repo.mark_chunk_failed(table_id, chunk_id, str(exc))
         return False
 
     def _run_single_attempt(
-        self, request: ExtractTableInput, chunk: ChunkSpec
+        self, request: ExtractTableInput, chunk: ChunkSpec, tracker: _ProgressTracker
     ) -> None:
         table_id = request.table.identifier
+        started_at = time.monotonic()
         self._deps.state_repo.mark_chunk_running(table_id, chunk.chunk_id)
         write_request = ChunkWriteRequest(
             table=table_id,
@@ -248,6 +317,18 @@ class ExtractTableUseCase:
             self._raise_if_stopped()
             self._deps.state_repo.mark_chunk_completed(
                 table_id, chunk.chunk_id, write_result
+            )
+            done = tracker.increment()
+            elapsed = time.monotonic() - started_at
+            self._log(
+                logging.INFO,
+                "[%d/%d] chunk %s completed: rows=%d files=%d elapsed=%.2fs",
+                done,
+                tracker.total,
+                chunk.chunk_id,
+                write_result.row_count,
+                len(write_result.files),
+                elapsed,
             )
         finally:
             self._deps.parquet_writer.release_memory()

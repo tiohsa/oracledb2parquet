@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -297,6 +298,8 @@ class _TableExtractionContext:
 
 def _extract_single_table(table_cfg: TableConfig, ctx: _TableExtractionContext) -> None:
     app_config = ctx.app_config
+    started = time.monotonic()
+    ctx.logger.info("starting table %s", table_cfg.full_name)
     planned = ctx.planner.execute(
         PlanTableInput(table=table_cfg, max_chunks=app_config.max_chunks)
     )
@@ -337,13 +340,22 @@ def _extract_single_table(table_cfg: TableConfig, ctx: _TableExtractionContext) 
             verify_count=ctx.verify_count,
         )
     )
+    elapsed = time.monotonic() - started
     ctx.logger.info(
-        "completed table %s: rows=%d skipped=%d manifest=%s",
+        "completed table %s: rows=%d skipped=%d elapsed=%.2fs manifest=%s",
         table_cfg.full_name,
         extract_out.total_rows,
         extract_out.skipped_chunks,
+        elapsed,
         manifest_out.manifest_path,
     )
+    verification = manifest_out.manifest.verification
+    if verification.verify_count_executed:
+        ctx.logger.info(
+            "verify_count db_count=%s min_max_matched=%s",
+            verification.db_count,
+            verification.min_max_matched,
+        )
 
 
 def _run_extract(
@@ -353,6 +365,7 @@ def _run_extract(
     verify_count: bool,
     logger: logging.Logger,
 ) -> int:
+    run_started = time.monotonic()
     ports.disk_monitor.ensure_free_space(app_config.output_dir, _required_free_bytes(app_config))
     planner = PlanTableUseCase(ports.schema_catalog, ports.min_max_provider)
     restore_signals = ports.stop_coordinator.install_signal_handlers()
@@ -371,6 +384,7 @@ def _run_extract(
                         backoff=ports.backoff,
                         stop_controller=ports.stop_coordinator,
                         chunk_cleaner=FsChunkCleaner(),
+                        logger=logger,
                     )
                 ),
                 manifest_use_case=VerifyAndPublishManifestUseCase(
@@ -385,6 +399,8 @@ def _run_extract(
                 _extract_single_table(table_cfg, ctx)
     finally:
         restore_signals()
+    total_elapsed = time.monotonic() - run_started
+    logger.info("completed extraction: tables=%d elapsed=%.2fs", len(tables), total_elapsed)
     return EXIT_OK
 
 
@@ -442,7 +458,12 @@ def main(
         if isinstance(exc, SystemExit):
             raise
         code = map_exception_to_exit_code(exc)
-        active_logger[0].error("execution failed (exit=%d): %s", code, exc)
+        active_logger[0].error(
+            "execution failed (exit=%d): %s",
+            code,
+            exc,
+            exc_info=active_logger[0].isEnabledFor(logging.DEBUG),
+        )
         return code
 
 

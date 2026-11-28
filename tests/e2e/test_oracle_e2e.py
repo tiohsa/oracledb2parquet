@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -617,3 +618,25 @@ def test_e2e_parallelism_four_and_out_of_range_plus_permissions(
     assert file_mode_bits(tmp_path / "ok" / "output") == 0o750
     assert bad_rc == EXIT_ERROR
     assert "parallelism" in (bad_out + bad_err)
+
+
+@pytest.mark.e2e
+def test_e2e_structured_logging_progress_elapsed_and_verify_count(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    log_file = tmp_path / "e2e_logging.log"
+    cfg = write_e2e_config(tmp_path, ORDERS_TOML, log_file=log_file)
+    code = run_cli_with_env(["--config", str(cfg), "--verify-count"], oracle_e2e_env)
+    log_text = log_file.read_text(encoding="utf-8")
+
+    assert (code, "starting table E2E_APP.ORDERS" in log_text) == (EXIT_OK, True)
+    assert re.search(
+        r"\[\d+/3\] chunk .+ completed: rows=\d+ files=\d+ elapsed=\d+\.\d+s",
+        log_text,
+    )
+    assert re.search(
+        r"completed table E2E_APP\.ORDERS: rows=4 skipped=0 elapsed=\d+\.\d+s manifest=",
+        log_text,
+    )
+    assert "verify_count db_count=4 min_max_matched=True" in log_text
+    assert re.search(r"completed extraction: tables=1 elapsed=\d+\.\d+s", log_text)

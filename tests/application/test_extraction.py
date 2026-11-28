@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import io
+import logging
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -189,6 +192,18 @@ def _make_deps(
     )
 
 
+def _make_test_logger(level: int = logging.DEBUG) -> tuple[logging.Logger, io.StringIO]:
+    buf = io.StringIO()
+    logger = logging.getLogger(f"test.extraction.{id(buf)}")
+    logger.handlers.clear()
+    logger.setLevel(level)
+    logger.propagate = False
+    handler = logging.StreamHandler(buf)
+    handler.setFormatter(logging.Formatter("%(levelname)s:%(message)s"))
+    logger.addHandler(handler)
+    return logger, buf
+
+
 def test_disk_guard_takes_priority_over_signal_stop(tmp_path: Path) -> None:
     req = _make_chunked_input(tmp_path, parallelism=1)
     coord = StopCoordinator()
@@ -347,3 +362,104 @@ def test_recovers_incomplete_chunks_and_produces_parquet_files(tmp_path: Path) -
     assert out.completed_chunks == 3
     assert len(parquets) == 2
     assert not stale_dir.exists()
+
+
+def test_logs_info_progress_and_elapsed_for_parallel_extraction(tmp_path: Path) -> None:
+    req = _make_chunked_input(tmp_path, parallelism=2)
+    reader = InMemoryChunkReader(
+        {"c000001": [[[1, "a"], [2, "b"]]], "c000002": [[[11, "c"]]], "null": [[[None, "n"]]]}
+    )
+    logger, buf = _make_test_logger(logging.INFO)
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        deps = replace(_make_deps(repo, reader), logger=logger)
+        ExtractTableUseCase(deps).execute(req)
+
+    output = buf.getvalue()
+    assert (
+        "INFO:starting extraction for APP.EVENTS: "
+        "total=3 pending=3 skipped=0 recovered=3 parallelism=2"
+    ) in output
+    assert "INFO:[1/3] chunk " in output
+    assert "INFO:[2/3] chunk " in output
+    assert "INFO:[3/3] chunk null completed: rows=1 files=1 elapsed=" in output
+    assert "DEBUG:" not in output
+
+
+def test_logs_debug_attempts_and_warn_on_transient_retry(tmp_path: Path) -> None:
+    req = _make_chunked_input(tmp_path, parallelism=1)
+
+    def _flaky(_chunk: ChunkSpec, attempt: int) -> Iterator[Sequence[Sequence[object]]]:
+        if attempt == 1:
+            raise TransientOracleError("ORA-03113: connection lost")
+        yield [[1, "a"]]
+
+    reader = InMemoryChunkReader({"c000001": _flaky, "c000002": [[[11, "c"]]], "null": []})
+    logger, buf = _make_test_logger(logging.DEBUG)
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        deps = replace(_make_deps(repo, reader), logger=logger)
+        ExtractTableUseCase(deps).execute(req)
+
+    output = buf.getvalue()
+    assert "DEBUG:starting chunk c000001 (attempt 1/3)" in output
+    assert (
+        "WARNING:chunk c000001 transient error (attempt 1/3), retrying in 1.00s: ORA-03113"
+        in output
+    )
+    assert "DEBUG:starting chunk c000001 (attempt 2/3)" in output
+    assert "INFO:[1/3] chunk c000001 completed: rows=1 files=1 elapsed=" in output
+
+
+def test_logs_warn_on_coordinated_stop_abort(tmp_path: Path) -> None:
+    req = _make_chunked_input(tmp_path, parallelism=1)
+    coord = StopCoordinator()
+
+    def _abort(_chunk: ChunkSpec, _attempt: int) -> Iterator[Sequence[Sequence[object]]]:
+        coord.request_stop("signal", "SIGTERM received")
+        yield [[1, "a"]]
+
+    reader = InMemoryChunkReader({"c000001": _abort})
+    logger, buf = _make_test_logger(logging.WARNING)
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        deps = replace(_make_deps(repo, reader, stop_controller=coord), logger=logger)
+        with pytest.raises(ExtractionAbortedError, match="SIGTERM"):
+            ExtractTableUseCase(deps).execute(req)
+
+    output = buf.getvalue()
+    assert "WARNING:chunk c000001 stopped/aborted: SIGTERM received" in output
+
+
+def test_logs_error_on_permanent_failure(tmp_path: Path) -> None:
+    req = _make_chunked_input(tmp_path, parallelism=1)
+
+    def _perm(_chunk: ChunkSpec, _attempt: int) -> Iterator[Sequence[Sequence[object]]]:
+        raise PermanentOracleError("ORA-00942: table or view does not exist")
+        yield []
+
+    reader = InMemoryChunkReader({"c000001": _perm})
+    logger, buf = _make_test_logger(logging.ERROR)
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        deps = replace(_make_deps(repo, reader), logger=logger)
+        with pytest.raises(PermanentOracleError, match="ORA-00942"):
+            ExtractTableUseCase(deps).execute(req)
+
+    assert "ERROR:chunk c000001 failed: ORA-00942: table or view does not exist" in buf.getvalue()
+
+
+def test_logs_error_on_exhausted_transient_retries(tmp_path: Path) -> None:
+    req = _make_chunked_input(tmp_path, parallelism=1)
+
+    def _always_fail(_chunk: ChunkSpec, _attempt: int) -> Iterator[Sequence[Sequence[object]]]:
+        raise TransientOracleError("ORA-03113: end-of-file")
+        yield []
+
+    reader = InMemoryChunkReader({"c000001": _always_fail})
+    logger, buf = _make_test_logger(logging.WARNING)
+    with SqliteStateRepository(tmp_path / "state.db") as repo:
+        deps = replace(_make_deps(repo, reader), logger=logger)
+        with pytest.raises(TransientOracleError, match="ORA-03113"):
+            ExtractTableUseCase(deps).execute(req)
+
+    output = buf.getvalue()
+    assert "WARNING:chunk c000001 transient error (attempt 1/3), retrying in 1.00s:" in output
+    assert "WARNING:chunk c000001 transient error (attempt 2/3), retrying in 2.00s:" in output
+    assert "ERROR:chunk c000001 failed: ORA-03113: end-of-file" in output
