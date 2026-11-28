@@ -194,32 +194,39 @@ def _required_free_bytes(app_config: AppConfig) -> int:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _OraclePortContext:
+    app_config: AppConfig
+    runtime: CliRuntime
+    config_loader: ConfigLoaderPort
+    stop_coordinator: StopCoordinator
+    secrets: list[str]
+    logger: logging.Logger | None = None
+
+
 def _resolve_oracle_ports(
-    app_config: AppConfig,
-    runtime: CliRuntime,
-    config_loader: ConfigLoaderPort,
-    stop_coordinator: StopCoordinator,
-    secrets: list[str],
+    ctx: _OraclePortContext,
 ) -> tuple[SchemaCatalogPort, MinMaxProviderPort, ChunkReaderPort]:
     needs_oracle = (
-        runtime.schema_catalog is None
-        or runtime.min_max_provider is None
-        or runtime.chunk_reader is None
+        ctx.runtime.schema_catalog is None
+        or ctx.runtime.min_max_provider is None
+        or ctx.runtime.chunk_reader is None
     )
     oracle_adapter: OracleThinAdapter | None = None
     if needs_oracle:
-        creds = config_loader.load_credentials()
-        secrets.append(creds.password)
-        split_keys = {t.identifier: t.split_key for t in app_config.tables if t.split_key}
+        creds = ctx.config_loader.load_credentials()
+        ctx.secrets.append(creds.password)
+        split_keys = {t.identifier: t.split_key for t in ctx.app_config.tables if t.split_key}
         oracle_adapter = OracleThinAdapter(
             credentials=creds,
             split_keys=split_keys,
-            stop_coordinator=stop_coordinator,
+            stop_coordinator=ctx.stop_coordinator,
+            logger=ctx.logger,
         )
 
-    schema_catalog = runtime.schema_catalog or oracle_adapter
-    min_max_provider = runtime.min_max_provider or oracle_adapter
-    chunk_reader = runtime.chunk_reader or oracle_adapter
+    schema_catalog = ctx.runtime.schema_catalog or oracle_adapter
+    min_max_provider = ctx.runtime.min_max_provider or oracle_adapter
+    chunk_reader = ctx.runtime.chunk_reader or oracle_adapter
     if schema_catalog is None or min_max_provider is None or chunk_reader is None:
         raise ConfigurationError("failed to initialize Oracle outbound ports")
     return schema_catalog, min_max_provider, chunk_reader
@@ -230,6 +237,7 @@ def _resolve_ports(
     runtime: CliRuntime,
     config_loader: ConfigLoaderPort,
     secrets: list[str],
+    logger: logging.Logger | None = None,
 ) -> _ResolvedPorts:
     stop_coordinator = runtime.stop_coordinator or StopCoordinator()
     disk_monitor = runtime.disk_monitor or PosixDiskSpaceMonitor()
@@ -239,7 +247,14 @@ def _resolve_ports(
     )
     backoff = runtime.backoff or SleepBackoff(stop_coordinator.stop_event)
     schema_catalog, min_max_provider, chunk_reader = _resolve_oracle_ports(
-        app_config, runtime, config_loader, stop_coordinator, secrets
+        _OraclePortContext(
+            app_config=app_config,
+            runtime=runtime,
+            config_loader=config_loader,
+            stop_coordinator=stop_coordinator,
+            secrets=secrets,
+            logger=logger,
+        )
     )
     return _ResolvedPorts(
         schema_catalog=schema_catalog,
@@ -425,7 +440,7 @@ def _execute_cli(
         return EXIT_OK
 
     tables = select_target_tables(app_config, args.table)
-    ports = _resolve_ports(app_config, runtime, config_loader, secrets)
+    ports = _resolve_ports(app_config, runtime, config_loader, secrets, logger=active_logger[0])
     if secrets:
         active_logger[0] = configure_logging(
             level=log_level, log_file=app_config.log_file, secrets=secrets

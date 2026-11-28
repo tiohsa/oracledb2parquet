@@ -640,3 +640,82 @@ def test_e2e_structured_logging_progress_elapsed_and_verify_count(
     )
     assert "verify_count db_count=4 min_max_matched=True" in log_text
     assert re.search(r"completed extraction: tables=1 elapsed=\d+\.\d+s", log_text)
+
+
+@pytest.mark.e2e
+def test_e2e_debug_log_level_emits_expanded_oracle_sql_and_info_suppresses(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    debug_cfg = write_e2e_config(tmp_path / "dbg", ORDERS_TOML)
+    info_cfg = write_e2e_config(tmp_path / "inf", ORDERS_TOML)
+    dbg_rc, dbg_out, _ = run_cli_subprocess(
+        ["--config", str(debug_cfg), "--log-level", "DEBUG"], oracle_e2e_env
+    )
+    inf_rc, inf_out, _ = run_cli_subprocess(["--config", str(info_cfg)], oracle_e2e_env)
+
+    assert (dbg_rc, inf_rc) == (EXIT_OK, EXIT_OK)
+    assert "oracle_sql" in dbg_out
+    assert re.search(r"oracle_sql elapsed=\d+\.\d+s rows=\d+ sql=SELECT ", dbg_out)
+    assert ":chunk_start" not in dbg_out
+    assert "oracle_sql" not in inf_out
+
+
+_CHUNK_SQL_LOG_RE = re.compile(
+    r"oracle_sql elapsed=\d+\.\d+s rows=(\d+) sql=(SELECT .+?(WHERE .+?)) binds="
+)
+
+
+def _extract_chunk_read_sqls(log_output: str) -> dict[str, int]:
+    """Extract chunk-read WHERE clauses and row counts from DEBUG oracle_sql log lines."""
+    chunk_sqls: dict[str, int] = {}
+    for line in log_output.splitlines():
+        if "oracle_sql" not in line:
+            continue
+        match = _CHUNK_SQL_LOG_RE.search(line)
+        if match is None:
+            continue
+        rows, where_clause = int(match.group(1)), match.group(3)
+        chunk_sqls[where_clause] = rows
+    return chunk_sqls
+
+
+@pytest.mark.e2e
+def test_e2e_debug_log_verifies_int_and_null_split_chunk_sql(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    cfg = write_e2e_config(tmp_path, ORDERS_TOML)
+    rc, out, _ = run_cli_subprocess(["--config", str(cfg), "--log-level", "DEBUG"], oracle_e2e_env)
+    chunk_sqls = _extract_chunk_read_sqls(out)
+
+    assert rc == EXIT_OK
+    assert ":chunk_start" not in out
+    assert chunk_sqls == {
+        'WHERE "ID" >= 1 AND "ID" < 11': 2,
+        'WHERE "ID" >= 11 AND "ID" <= 15': 1,
+        'WHERE "ID" IS NULL': 1,
+    }
+
+
+@pytest.mark.e2e
+def test_e2e_debug_log_verifies_datetime_range_split_chunk_sql(
+    tmp_path: Path, oracle_e2e_env: OracleE2EEnv
+) -> None:
+    cfg = write_e2e_config(
+        tmp_path,
+        '[[tables]]\nowner = "E2E_APP"\ntable_name = "ORDERS"\nmode = "chunked"\n'
+        'split_key = "CREATED_AT"\nsplit_key_type = "datetime"\nchunk_width = "1d"\n'
+        'range_start = "2026-01-01T00:00:00"\nrange_end = "2026-01-02T23:59:59"\n',
+    )
+    rc, out, _ = run_cli_subprocess(["--config", str(cfg), "--log-level", "DEBUG"], oracle_e2e_env)
+    chunk_sqls = _extract_chunk_read_sqls(out)
+    ts_format = "'YYYY-MM-DD HH24:MI:SS.FF6'"
+    day1 = f"TO_TIMESTAMP('2026-01-01 08:30:00.000000', {ts_format})"
+    day2 = f"TO_TIMESTAMP('2026-01-02 08:30:00.000000', {ts_format})"
+    day2_end = f"TO_TIMESTAMP('2026-01-02 12:00:00.000000', {ts_format})"
+
+    assert rc == EXIT_OK
+    assert ":chunk_start" not in out
+    assert chunk_sqls == {
+        f'WHERE "CREATED_AT" >= {day1} AND "CREATED_AT" < {day2}': 1,
+        f'WHERE "CREATED_AT" >= {day2} AND "CREATED_AT" <= {day2_end}': 1,
+    }

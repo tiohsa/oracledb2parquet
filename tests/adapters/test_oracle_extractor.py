@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
@@ -12,6 +14,7 @@ from oracle2parquet.adapters.outbound.oracle_extractor import (
     INT64_MAX,
     INT64_MIN,
     OracleThinAdapter,
+    _format_sql_for_log,
     build_chunk_query,
     classify_oracle_error,
     convert_cell_value,
@@ -313,3 +316,169 @@ def test_oracle_adapter_handles_empty_min_max_and_multi_batch_read_chunk() -> No
     assert adapter.get_min_max(table, "ID") == (None, None)
     assert list(adapter.read_chunk(table, cols, chunk, 1)) == [[[1]], [[2]]]
     assert list(adapter.read_chunk(table, cols, chunk, 1)) == []
+
+
+def test_read_chunk_logs_single_debug_line_with_total_rows_and_binds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    table = TableIdentifier("APP", "ORDERS")
+    cols = (ColumnSpec("ID", "NUMBER", 18, 0),)
+    cur = _FakeCursor([[(Decimal("1"),), (Decimal("2"),)], [(Decimal("3"),)], []])
+    logger = logging.getLogger("test.oracle.read_ok")
+    adapter = OracleThinAdapter(
+        creds,
+        split_keys={table: "ID"},
+        connection_factory=lambda: _FakeConnection(cur),
+        logger=logger,
+    )
+    chunk = ChunkSpec("c000001", "range", 1, 10, is_final=False)
+    with caplog.at_level(logging.DEBUG, logger="test.oracle.read_ok"):
+        batches = list(adapter.read_chunk(table, cols, chunk, 2))
+
+    assert len(batches) == 2
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].getMessage()
+    assert caplog.records[0].levelno == logging.DEBUG
+    assert all(
+        tok in msg
+        for tok in (
+            "rows=3",
+            "elapsed=",
+            'WHERE "ID" >= 1 AND "ID" < 10',
+            "binds={'chunk_start': 1, 'chunk_end': 10}",
+        )
+    )
+    assert ":chunk_start" not in msg
+
+
+def test_read_chunk_logs_debug_via_finally_on_error(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _FailingFetchCursor(_FakeCursor):
+        def fetchmany(self, size: int) -> list[tuple[object, ...]]:
+            if self._batches:
+                return super().fetchmany(size)
+            raise RuntimeError("ORA-03113: eof")
+
+    ticks = iter([1.0, 1.1, 2.0, 2.05, 3.0, 3.2])
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    table = TableIdentifier("APP", "ORDERS")
+    cols = (ColumnSpec("ID", "NUMBER", 18, 0),)
+    cur = _FailingFetchCursor([[(Decimal("1"),), (Decimal("2"),)]])
+    logger = logging.getLogger("test.oracle.read_err")
+    adapter = OracleThinAdapter(
+        creds, connection_factory=lambda: _FakeConnection(cur), logger=logger
+    )
+    chunk = ChunkSpec("full", "full", None, None, True)
+    with (
+        caplog.at_level(logging.DEBUG, logger="test.oracle.read_err"),
+        pytest.raises(TransientOracleError),
+    ):
+        list(adapter.read_chunk(table, cols, chunk, 2))
+
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].getMessage()
+    assert all(tok in msg for tok in ("rows=2", "elapsed=0.3500s", "sql=SELECT", "binds={}"))
+
+
+def test_metadata_queries_log_debug_without_rows_field(caplog: pytest.LogCaptureFixture) -> None:
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    table = TableIdentifier("APP", "ORDERS")
+    conns = [
+        _FakeConnection(_FakeCursor([[("ID", "NUMBER", 18, 0, "N")]])),
+        _FakeConnection(_FakeCursor([[(Decimal("1"), Decimal("9"))]])),
+        _FakeConnection(_FakeCursor([[(42,)]])),
+    ]
+    logger = logging.getLogger("test.oracle.meta")
+    adapter = OracleThinAdapter(creds, connection_factory=lambda: conns.pop(0), logger=logger)
+    with caplog.at_level(logging.DEBUG, logger="test.oracle.meta"):
+        adapter.list_columns(table)
+        adapter.get_min_max(table, "ID")
+        adapter.count_rows(table)
+
+    assert len(caplog.records) == 3
+    msgs = [r.getMessage() for r in caplog.records]
+    assert all(r.levelno == logging.DEBUG for r in caplog.records)
+    assert all("elapsed=" in m and "sql=" in m and "binds=" in m for m in msgs)
+    assert all("rows=" not in m for m in msgs)
+
+
+def test_metadata_query_logs_debug_via_finally_on_error(caplog: pytest.LogCaptureFixture) -> None:
+    class _FailingExecCursor(_FakeCursor):
+        def execute(self, sql: str, binds: object = None) -> None:
+            raise RuntimeError("ORA-00942: table does not exist")
+
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    table = TableIdentifier("APP", "ORDERS")
+    logger = logging.getLogger("test.oracle.meta_err")
+    adapter = OracleThinAdapter(
+        creds, connection_factory=lambda: _FakeConnection(_FailingExecCursor([])), logger=logger
+    )
+    with (
+        caplog.at_level(logging.DEBUG, logger="test.oracle.meta_err"),
+        pytest.raises(PermanentOracleError),
+    ):
+        adapter.count_rows(table)
+
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].getMessage()
+    assert all(tok in msg for tok in ("elapsed=", "sql=SELECT COUNT(*)", "binds={}"))
+    assert "rows=" not in msg
+
+
+def test_oracle_adapter_skips_sql_logs_when_logger_none_or_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    table = TableIdentifier("APP", "ORDERS")
+    cols = (ColumnSpec("ID", "NUMBER", 18, 0),)
+    chunk = ChunkSpec("full", "full", None, None, True)
+    info_logger = logging.getLogger("test.oracle.info")
+    info_logger.setLevel(logging.INFO)
+    conns = [
+        _FakeConnection(_FakeCursor([[("ID", "NUMBER", 18, 0, "N")]])),
+        _FakeConnection(_FakeCursor([[(Decimal("1"),)]])),
+        _FakeConnection(_FakeCursor([[("ID", "NUMBER", 18, 0, "N")]])),
+        _FakeConnection(_FakeCursor([[(Decimal("1"),)]])),
+    ]
+    none_adapter = OracleThinAdapter(creds, connection_factory=lambda: conns.pop(0), logger=None)
+    info_adapter = OracleThinAdapter(
+        creds, connection_factory=lambda: conns.pop(0), logger=info_logger
+    )
+    with caplog.at_level(logging.INFO, logger="test.oracle.info"):
+        none_adapter.list_columns(table)
+        list(none_adapter.read_chunk(table, cols, chunk, 10))
+        info_adapter.list_columns(table)
+        list(info_adapter.read_chunk(table, cols, chunk, 10))
+
+    assert caplog.records == []
+
+
+def test_format_sql_for_log_formats_oracle_types_and_preserves_unknowns() -> None:
+    sql = (
+        "SELECT * FROM T WHERE S = :s AND TS = :ts AND D = :d "
+        "AND B1 = :b1 AND B0 = :b0 AND N = :n AND U = :missing"
+    )
+    binds = {
+        "s": "O'Reilly",
+        "ts": datetime(2026, 2, 1, 10, 20, 30, 123456),
+        "d": date(2026, 2, 1),
+        "b1": True,
+        "b0": False,
+        "n": None,
+    }
+    formatted = _format_sql_for_log(sql, binds)
+    assert formatted == (
+        "SELECT * FROM T WHERE S = 'O''Reilly' "
+        "AND TS = TO_TIMESTAMP('2026-02-01 10:20:30.123456', 'YYYY-MM-DD HH24:MI:SS.FF6') "
+        "AND D = DATE '2026-02-01' AND B1 = 1 AND B0 = 0 AND N = NULL AND U = :missing"
+    )
+
+
+def test_format_sql_for_log_handles_non_mapping_and_empty_binds() -> None:
+    sql = "SELECT * FROM T WHERE ID = :id"
+    assert _format_sql_for_log(sql, {}) == sql
+    assert _format_sql_for_log(sql, None) == sql
+    assert _format_sql_for_log(sql, (1,)) == sql

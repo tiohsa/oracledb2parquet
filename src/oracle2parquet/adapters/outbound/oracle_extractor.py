@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, cast
+from typing import Any, TypedDict, Unpack, cast
 
 import oracledb
 
@@ -45,6 +47,45 @@ _TRANSIENT_ERROR_CODES: frozenset[str] = frozenset(
     }
 )
 _CODE_RE = re.compile(r"\b(?:ORA|DPY)-\d{4,5}\b")
+_BIND_PARAM_RE = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _format_bind_value(val: object) -> str:
+    try:
+        if val is None:
+            formatted = "NULL"
+        elif isinstance(val, bool):
+            formatted = "1" if val else "0"
+        elif isinstance(val, (int, float, Decimal)):
+            formatted = str(val)
+        elif isinstance(val, datetime):
+            formatted = (
+                f"TO_TIMESTAMP('{val.strftime('%Y-%m-%d %H:%M:%S.%f')}', "
+                "'YYYY-MM-DD HH24:MI:SS.FF6')"
+            )
+        elif isinstance(val, date):
+            formatted = f"DATE '{val.strftime('%Y-%m-%d')}'"
+        elif isinstance(val, str):
+            escaped = val.replace("'", "''")
+            formatted = f"'{escaped}'"
+        else:
+            formatted = repr(val)
+    except Exception:
+        return repr(val)
+    return formatted
+
+
+def _format_sql_for_log(sql: str, binds: object) -> str:
+    if not isinstance(binds, Mapping) or not binds:
+        return sql
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name not in binds:
+            return match.group(0)
+        return _format_bind_value(binds[name])
+
+    return _BIND_PARAM_RE.sub(_replace, sql)
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,22 +329,53 @@ def _convert_batch(
     ]
 
 
+class _OracleAdapterOptions(TypedDict, total=False):
+    options: OracleConnectionOptions | None
+    split_keys: Mapping[TableIdentifier, str] | None
+    stop_coordinator: StopCoordinator | None
+    connection_factory: Callable[[], Any] | None
+    logger: logging.Logger | None
+
+
 class OracleThinAdapter:
     """python-oracledb Thin-mode adapter for schema catalog, MIN/MAX, and chunk streaming."""
 
     def __init__(
         self,
         credentials: OracleCredentials,
-        options: OracleConnectionOptions | None = None,
-        split_keys: Mapping[TableIdentifier, str] | None = None,
-        stop_coordinator: StopCoordinator | None = None,
-        connection_factory: Callable[[], Any] | None = None,
+        **kwargs: Unpack[_OracleAdapterOptions],
     ) -> None:
         self._credentials = credentials
-        self._options = options or OracleConnectionOptions()
+        self._options = kwargs.get("options") or OracleConnectionOptions()
+        split_keys = kwargs.get("split_keys")
         self._split_keys = dict(split_keys) if split_keys else {}
-        self._stop_coordinator = stop_coordinator
-        self._connection_factory = connection_factory
+        self._stop_coordinator = kwargs.get("stop_coordinator")
+        self._connection_factory = kwargs.get("connection_factory")
+        self._logger = kwargs.get("logger")
+
+    def _log_sql(
+        self,
+        sql: str,
+        binds: object,
+        elapsed: float,
+        *,
+        rows: int | None = None,
+    ) -> None:
+        if self._logger is None or not self._logger.isEnabledFor(logging.DEBUG):
+            return
+        formatted_sql = _format_sql_for_log(sql, binds)
+        if rows is None:
+            self._logger.debug(
+                "oracle_sql elapsed=%.4fs sql=%s binds=%r", elapsed, formatted_sql, binds
+            )
+            return
+        self._logger.debug(
+            "oracle_sql elapsed=%.4fs rows=%d sql=%s binds=%r",
+            elapsed,
+            rows,
+            formatted_sql,
+            binds,
+        )
 
     def _connect(self) -> Any:
         if self._connection_factory is not None:
@@ -333,9 +405,15 @@ class OracleThinAdapter:
             "WHERE OWNER = :owner AND TABLE_NAME = :table_name "
             "ORDER BY COLUMN_ID"
         )
+        binds: dict[str, object] = {"owner": table.owner, "table_name": table.table_name}
         with self._managed_connection() as conn, conn.cursor() as cursor:
-            cursor.execute(sql, {"owner": table.owner, "table_name": table.table_name})
-            return tuple(_row_to_column_spec(row) for row in cursor.fetchall())
+            started = time.monotonic()
+            try:
+                cursor.execute(sql, binds)
+                rows = cursor.fetchall()
+            finally:
+                self._log_sql(sql, binds, time.monotonic() - started)
+            return tuple(_row_to_column_spec(row) for row in rows)
 
     def get_min_max(
         self,
@@ -351,8 +429,12 @@ class OracleThinAdapter:
         sql = _build_select_sql(f"MIN({escaped_key}), MAX({escaped_key})", table, where_clause)
         with self._managed_connection() as conn, conn.cursor() as cursor:
             cursor.outputtypehandler = _decimal_output_type_handler
-            cursor.execute(sql, binds)
-            row = cursor.fetchone()
+            started = time.monotonic()
+            try:
+                cursor.execute(sql, binds)
+                row = cursor.fetchone()
+            finally:
+                self._log_sql(sql, binds, time.monotonic() - started)
         if row is None or (row[0] is None and row[1] is None):
             return (None, None)
         return (self._normalize_boundary(row[0]), self._normalize_boundary(row[1]))
@@ -371,9 +453,26 @@ class OracleThinAdapter:
         with self._managed_connection() as conn, conn.cursor() as cursor:
             cursor.arraysize = fetch_size
             cursor.outputtypehandler = _decimal_output_type_handler
-            cursor.execute(sql, binds)
-            while raw_rows := cursor.fetchmany(fetch_size):
-                yield _convert_batch(raw_rows, col_types)
+            oracle_elapsed = 0.0
+            total_rows = 0
+            try:
+                t0 = time.monotonic()
+                try:
+                    cursor.execute(sql, binds)
+                finally:
+                    oracle_elapsed += time.monotonic() - t0
+                while True:
+                    t0 = time.monotonic()
+                    try:
+                        raw_rows = cursor.fetchmany(fetch_size)
+                    finally:
+                        oracle_elapsed += time.monotonic() - t0
+                    if not raw_rows:
+                        break
+                    total_rows += len(raw_rows)
+                    yield _convert_batch(raw_rows, col_types)
+            finally:
+                self._log_sql(sql, binds, oracle_elapsed, rows=total_rows)
 
     def count_rows(
         self,
@@ -398,8 +497,12 @@ class OracleThinAdapter:
             )
         sql = _build_select_sql("COUNT(*)", table, where_clause)
         with self._managed_connection() as conn, conn.cursor() as cursor:
-            cursor.execute(sql, binds)
-            row = cursor.fetchone()
+            started = time.monotonic()
+            try:
+                cursor.execute(sql, binds)
+                row = cursor.fetchone()
+            finally:
+                self._log_sql(sql, binds, time.monotonic() - started)
         return int(row[0]) if row is not None else 0
 
     @contextmanager

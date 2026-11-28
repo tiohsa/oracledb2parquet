@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime
 from decimal import Decimal
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import oracle2parquet.adapters.inbound.cli as cli_mod
 from oracle2parquet.adapters.inbound.cli import (
     EXIT_DISK_FULL,
     EXIT_ERROR,
@@ -500,3 +502,45 @@ def test_e2e_debug_mode_emits_redacted_traceback_in_log_file(tmp_path: Path) -> 
     assert secret not in debug_text
     assert "[REDACTED]" in debug_text
     assert "Traceback (most recent call last):" not in info_text
+
+
+def test_execute_cli_passes_active_logger_to_oracle_thin_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: list[logging.Logger | None] = []
+
+    class _SpyOracleAdapter:
+        def __init__(
+            self,
+            credentials: object,
+            *,
+            logger: logging.Logger | None = None,
+            **kwargs: object,
+        ) -> None:
+            _ = (credentials, kwargs)
+            captured.append(logger)
+
+        def list_columns(self, table: TableIdentifier) -> tuple[ColumnSpec, ...]:
+            _ = table
+            return ORDERS_COLS
+
+        def get_min_max(
+            self, table: TableIdentifier, split_key: str, **_kwargs: object
+        ) -> tuple[int, int]:
+            _ = (table, split_key)
+            return (0, 20)
+
+    monkeypatch.setattr(cli_mod, "OracleThinAdapter", _SpyOracleAdapter)
+    cfg = _write_config(tmp_path)
+    loader = TomlConfigLoader(
+        env={"ORACLE_USER": "scott", "ORACLE_PASSWORD": "pw", "ORACLE_DSN": "db:1521/orcl"}
+    )
+    code = main(
+        ["--config", str(cfg), "--validate", "--log-level", "DEBUG"],
+        runtime=CliRuntime(config_loader=loader, disk_monitor=InMemoryDiskSpaceMonitor(10_000_000)),
+    )
+
+    assert code == EXIT_OK
+    assert len(captured) == 1
+    assert isinstance(captured[0], logging.Logger)
+    assert captured[0].isEnabledFor(logging.DEBUG)

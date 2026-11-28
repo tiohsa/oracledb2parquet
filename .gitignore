@@ -226,3 +226,4 @@ __marimo__/
 
 # Local config
 config.toml
+credentials.env

@@ -122,7 +122,9 @@ enabled = true
 mode = "chunked"
 split_key = "CREATED_AT"
 split_key_type = "datetime"
-chunk_width = "1d"                  # 例: "1d", "6h", "30m", "60s" または秒数整数
+chunk_width = "1d"                  # "1d", "6h", "30m", "60s" (^\d+[dhms]$) または正の整数秒
+range_start = "2026-11-20 00:00:00" # 任意: naive な日時/日付 (ISO-8601 文字列または TOML 日時リテラル)
+range_end = "2026-11-21 23:59:59"   # 任意: 閉区間 (range_start <= col <= range_end)
 include_null_chunk = true
 fetch_size = 5000
 batch_rows = 50000
@@ -134,36 +136,52 @@ batch_rows = 50000
 | :--- | :--- | :--- |
 | `output_dir` | `/var/lib/oracle2parquet/output` | Parquet ファイルおよびマニフェストの出力ルート |
 | `state_db_path` | `/var/lib/oracle2parquet/state.db` | 進捗管理用 SQLite DB のパス（ローカルディスク推奨） |
-| `parallelism` | `1` | レンジチャンク並列実行数（`1`〜`4`） |
-| `fetch_size` | `10000` | Oracle カーソルのフェッチ行数 |
-| `batch_rows` | `100000` | Arrow バッチあたりの最大行数 |
-| `max_batch_bytes` | `67108864` (64 MiB) | Arrow バッチあたりの最大バイト数 |
-| `max_part_bytes` | `209715200` (200 MiB) | Parquet パートファイルのローテーションサイズ上限 |
-| `max_part_rows` | `1000000` | Parquet パートファイルあたりの最大行数 |
-| `disk_free_threshold_bytes` | `53687091200` (50 GiB) | ディスク空き容量ガードの閾値（バイト） |
-| `max_chunks` | `10000` | 1 テーブルあたりの最大許容チャンク数 |
-| `max_retries` | `3` | 一時的 DB/ネットワークエラー時のリトライ回数 |
-| `retry_backoff_seconds` | `5.0` | リトライ間隔の基本秒数 |
-| `log_level` | `"INFO"` | ログレベル（`DEBUG` / `INFO` / `WARN` / `ERROR`） |
-| `log_file` | なし（標準出力のみ） | ログ出力先ファイルパス（任意） |
+| `parallelism` | `1` | レンジチャンク並列実行数（`1`〜`4` の整数） |
+| `fetch_size` | `10000` | Oracle カーソルのフェッチ行数（正の整数 `>= 1`） |
+| `batch_rows` | `100000` | Arrow バッチあたりの最大行数（正の整数 `>= 1`） |
+| `max_batch_bytes` | `67108864` (64 MiB) | Arrow バッチあたりの最大バイト数（正の整数 `>= 1`） |
+| `max_part_bytes` | `209715200` (200 MiB) | Parquet パートファイルのローテーションサイズ上限（正の整数 `>= 1`） |
+| `max_part_rows` | `1000000` | Parquet パートファイルあたりの最大行数（正の整数 `>= 1`） |
+| `disk_free_threshold_bytes` | `53687091200` (50 GiB) | ディスク空き容量ガードの閾値（バイト、非負整数 `>= 0`） |
+| `max_chunks` | `10000` | 1 テーブルあたりの最大許容チャンク数（正の整数 `>= 1`） |
+| `max_retries` | `3` | 一時的 DB/ネットワークエラー時のリトライ回数（非負整数 `>= 0`） |
+| `retry_backoff_seconds` | `5.0` | リトライ間隔の基本秒数（非負数値 `>= 0.0`） |
+| `log_level` | `"INFO"` | ログレベル（`DEBUG` / `INFO` / `WARN` / `ERROR`、大文字小文字不問） |
+| `log_file` | なし（標準出力のみ） | ログ出力先ファイルパス文字列（任意） |
 
 #### `[[tables]]` セクション項目一覧
 
 | キー | 必須 | デフォルト値 | 説明 |
 | :--- | :---: | :--- | :--- |
-| `owner` | ✅ | — | Oracle スキーマ名 |
-| `table_name` | ✅ | — | Oracle テーブル名 |
+| `owner` | ✅ | — | Oracle スキーマ名（大文字正規化、`.` / `"` / 改行 / NUL 不可） |
+| `table_name` | ✅ | — | Oracle テーブル名（大文字正規化、`.` / `"` / 改行 / NUL 不可） |
 | `enabled` | — | `true` | `--table` 未指定時の抽出対象フラグ |
 | `mode` | — | `"full"` | 抽出モード（`"full"` または `"chunked"`） |
-| `split_key` | 条件付 | なし | `mode = "chunked"` 時の分割キー列名 |
+| `split_key` | 条件付 | なし | `mode = "chunked"` 時の分割キー列名（大文字正規化、`.` / `"` / 改行 / NUL 不可） |
 | `split_key_type` | 条件付 | なし | 分割キー型（`"int"` または `"datetime"`） |
-| `chunk_width` | 条件付 | なし | チャンク幅（`int` の場合は整数、`datetime` の場合は `"1d"`, `"6h"`, `"30m"` 等の期間文字列または整数秒） |
-| `range_start` | — | なし | `mode = "chunked"` 時の抽出下限（閉区間、片側指定可。`int` は整数、`datetime` は naive な日付/日時） |
-| `range_end` | — | なし | `mode = "chunked"` 時の抽出上限（閉区間、片側指定可。`int` は整数、`datetime` は naive な日付/日時） |
-| `include_null_chunk` | — | `false` | `split_key IS NULL` 専用チャンクを生成するか |
+| `chunk_width` | 条件付 | なし | チャンク幅（`int`: 正の整数、`datetime`: `^\d+[dhms]$` 形式の期間文字列または正の整数秒） |
+| `range_start` | — | なし | `mode = "chunked"` 時の抽出下限（閉区間・片側指定可。`int`: 整数、`datetime`: naive な ISO-8601 文字列または TOML 日付/日時） |
+| `range_end` | — | なし | `mode = "chunked"` 時の抽出上限（閉区間・片側指定可。書式は `range_start` と同一） |
+| `include_null_chunk` | — | `false` | `split_key IS NULL` 専用チャンクを生成するか（`mode = "chunked"` 専用） |
 | `verify_count` | — | `false` | テーブル完了時に `SELECT COUNT(*)` 突合を行うか |
-| `fetch_size` | — | `[global]` 継承 | テーブル単位のフェッチ行数上書き |
-| `batch_rows` | — | `[global]` 継承 | テーブル単位の Arrow バッチ行数上書き |
+| `fetch_size` | — | `[global]` 継承 | テーブル単位のフェッチ行数上書き（正の整数 `>= 1`） |
+| `batch_rows` | — | `[global]` 継承 | テーブル単位の Arrow バッチ行数上書き（正の整数 `>= 1`） |
+
+#### 書式・制約の詳細
+
+- **`range_start` / `range_end`（`mode = "chunked"` 専用）**:
+  - 閉区間（`range_start <= split_key <= range_end`）として評価されます。片側のみの指定（`range_start` のみ、または `range_end` のみ）および `range_start == range_end` も有効です（`range_start > range_end` や `mode = "full"` での指定は設定エラー・終了コード `1`）。
+  - **`split_key_type = "int"` の場合**: 整数（真偽値・文字列は不可）。例: `range_start = 1000`、`range_end = 50000`。
+  - **`split_key_type = "datetime"` の場合**: **タイムゾーンなし（naive）** の日付または日時を指定します。以下の形式が利用できます。
+    - **ISO-8601 形式の文字列**: `"YYYY-MM-DD"`, `"YYYY-MM-DDTHH:MM:SS"`, `"YYYY-MM-DD HH:MM:SS"`（Python `datetime.fromisoformat()` 準拠、マイクロ秒 `.ffffff` も可）。例: `"2026-11-20 00:00:00"`, `"2026-11-21T23:59:59"`。
+    - **TOML ネイティブの日付 / ローカル日時リテラル**（クォートなし）: `2026-11-20` や `2026-11-20T00:00:00`。
+    - **タイムゾーン不可**: `Z` や `+09:00` 等のタイムゾーン付き日時は拒否され、設定エラー（終了コード `1`）となります。
+    - **日付のみの扱い**: `"2026-11-21"` や `2026-11-21` のように時刻を省略した場合は `00:00:00` として解釈されます。その日の末尾まで含める場合は `"2026-11-21T23:59:59"`（必要に応じて `.999999`）のように時刻を明示してください。
+- **`chunk_width`（`mode = "chunked"` 時必須）**:
+  - **`split_key_type = "int"` の場合**: 正の整数（`> 0`）。例: `chunk_width = 10000`。
+  - **`split_key_type = "datetime"` の場合**: 正規表現 `^\d+[dhms]$` に一致する期間文字列（大文字小文字不問。単位は `d`=日, `h`=時, `m`=分, `s`=秒、正の期間。例: `"1d"`, `"6h"`, `"30m"`, `"60s"`）、または正の整数秒（`> 0`、例: `86400`）。
+- **テーブル識別子（`--table` / `--reset-table`）**:
+  - CLI 引数の `--table` と `--reset-table` は `<OWNER>.<TABLE_NAME>` 形式で指定します（大文字正規化、`.` で区切られた 2 要素のみ許容）。`--table` は複数回指定およびカンマ区切り（例: `--table APP.M_CUSTOMERS,APP.T_ORDERS`）が可能です。
 
 ---
 
