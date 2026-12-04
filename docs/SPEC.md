@@ -194,7 +194,7 @@
 ### 6.5 進捗管理・Resume 整合性・グレースフル停止・クラッシュリカバリ
 
 - ローカル SQLite DB（WAL モード、ファイル権限 `0o600`、`threading.Lock()` による単一ライター直列化、ロック待機タイムアウト設定）の `table_runs`、`chunks`、`chunk_files` テーブルに、テーブル設定ハッシュ、永続化済みチャンク計画、テーブル／チャンクごとの状態（`pending` / `running` / `completed` / `failed`）、出力ファイル一覧（ファイル名・サイズ）、出力件数、エラー詳細を記録する。
-- **設定ハッシュガード**: `owner`、テーブル名、抽出モード、分割キー、チャンク幅・境界、`range_start` / `range_end`、`include_null_chunk` からテーブルごとの決定論的 SHA-256 設定ハッシュ（`compute_table_config_hash`）を算出し、`--validate` 時および `save_plan`（Resume）時に前回と不一致の場合はデータ重複・欠損防止のため `ConfigHashMismatchError`（終了コード `1`）で停止する。
+- **設定ハッシュガード**: `owner`、テーブル名、抽出モード、分割キー、チャンク幅・境界、`range_start` / `range_end`、`include_null_chunk`、および指定時の `alias` / `columns` / `joins` からテーブルごとの決定論的 SHA-256 設定ハッシュ（`compute_table_config_hash`）を算出し、`--validate` 時および `save_plan`（Resume）時に前回と不一致の場合はデータ重複・欠損防止のため `ConfigHashMismatchError`（終了コード `1`）で停止する。
 - **グレースフル停止（`SIGTERM` / `SIGINT`）**: `StopCoordinator` が `SIGINT` / `SIGTERM` を捕捉して停止イベントをセットし、リトライ待機（`SleepBackoff`）を中断するとともに、実行中 Oracle コネクションのクエリキャンセル（`conn.cancel()`、タイムアウト 5 秒超過時は `conn.close()`）を実行する。中断したチャンクの `.staging/<chunk_id>/` および親ディレクトリ側の未確定ファイルを削除し、SQLite 上の当該チャンク状態を `pending` へ戻して終了する（`ExtractionAbortedError` / `KeyboardInterrupt`、終了コード `2`）。
 - **クラッシュリカバリ（`SIGKILL` / OOM 復旧）およびリトライ時クリーンアップ**: 次回起動時（`recover_incomplete_chunks`）およびチャンク単位リトライ前に、SQLite 上で `completed` 以外のすべてのチャンク（`pending` / `running` / `failed`）について、`.staging/<chunk_id>/` ディレクトリおよび親ディレクトリ（`<出力ルート>/<OWNER>.<TABLE_NAME>/`）に残存する当該チャンクの未確定パートファイル（`<OWNER>_<TABLE_NAME>_<chunk_id>_part*.parquet`）をすべて削除し、`pending` へ戻してから再実行する。プロモート途中で中断した場合もこの単一不変条件により冪等にロールバックでき、完了済みチャンク（`completed`）はローカル Parquet ファイルが退避・削除済みでも再抽出せずスキップする。
 

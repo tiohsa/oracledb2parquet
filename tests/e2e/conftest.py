@@ -266,7 +266,75 @@ _TABLE_DDLS: tuple[tuple[str, str], ...] = (
         "BAD_SCALE_GT_PREC",
         "CREATE TABLE E2E_APP.BAD_SCALE_GT_PREC (ID NUMBER(10, 0) NOT NULL, VAL NUMBER(5, 6))",
     ),
+    (
+        "JOIN_CUSTOMERS",
+        """
+        CREATE TABLE E2E_APP.JOIN_CUSTOMERS (
+            CUST_ID NUMBER(10, 0) NOT NULL,
+            TENANT_ID NUMBER(10, 0) NOT NULL,
+            NAME NVARCHAR2(64) NOT NULL,
+            TIER_CODE VARCHAR2(16) NOT NULL
+        )
+        """,
+    ),
+    (
+        "JOIN_TIERS",
+        """
+        CREATE TABLE E2E_APP.JOIN_TIERS (
+            TIER_CODE VARCHAR2(16) NOT NULL,
+            DISCOUNT_RATE NUMBER(5, 2) NOT NULL,
+            NOTES CLOB
+        )
+        """,
+    ),
+    (
+        "JOIN_ORDERS",
+        """
+        CREATE TABLE E2E_APP.JOIN_ORDERS (
+            ORDER_ID NUMBER(18, 0),
+            CUST_ID NUMBER(10, 0),
+            TENANT_ID NUMBER(10, 0) NOT NULL,
+            AMOUNT NUMBER(12, 2) NOT NULL,
+            RAW_PAYLOAD CLOB
+        )
+        """,
+    ),
+    (
+        "JOIN_ORDER_ITEMS",
+        """
+        CREATE TABLE E2E_APP.JOIN_ORDER_ITEMS (
+            ITEM_SEQ NUMBER(10, 0) NOT NULL,
+            ORDER_ID NUMBER(18, 0) NOT NULL,
+            SKU VARCHAR2(32) NOT NULL
+        )
+        """,
+    ),
 )
+
+
+def _seed_join_tables(cur: oracledb.Cursor) -> None:
+    cur.executemany(
+        "INSERT INTO E2E_APP.JOIN_CUSTOMERS VALUES (:1, :2, :3, :4)",
+        [(10, 1, "Alice", "GOLD"), (20, 1, "Bob", "SILVER"), (10, 2, "Charlie", "GOLD")],
+    )
+    cur.executemany(
+        "INSERT INTO E2E_APP.JOIN_TIERS VALUES (:1, :2, :3)",
+        [("GOLD", Decimal("15.50"), "gold tier note"), ("SILVER", Decimal("5.00"), "silver note")],
+    )
+    cur.executemany(
+        "INSERT INTO E2E_APP.JOIN_ORDERS VALUES (:1, :2, :3, :4, :5)",
+        [
+            (1, 10, 1, Decimal("100.00"), "clob-1"),
+            (2, 20, 1, Decimal("200.50"), "clob-2"),
+            (12, 99, 1, Decimal("50.00"), "clob-3"),
+            (15, 10, 2, Decimal("300.00"), "clob-4"),
+            (None, 10, 1, Decimal("0.00"), "clob-null"),
+        ],
+    )
+    cur.executemany(
+        "INSERT INTO E2E_APP.JOIN_ORDER_ITEMS VALUES (:1, :2, :3)",
+        [(1, 1, "SKU-A"), (2, 1, "SKU-B"), (3, 2, "SKU-C")],
+    )
 
 
 def _seed_tables(dsn: str, system_password: str, reader_password: str) -> None:
@@ -398,6 +466,7 @@ def _seed_tables(dsn: str, system_password: str, reader_password: str) -> None:
             cur.execute(
                 "INSERT INTO E2E_APP.BAD_BC_DATE VALUES (1, TO_DATE('-0001-01-01', 'SYYYY-MM-DD'))"
             )
+            _seed_join_tables(cur)
         conn.commit()
 
 

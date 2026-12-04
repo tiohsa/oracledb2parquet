@@ -22,6 +22,7 @@
 - **耐障害性と Resume**: SQLite（WAL モード）によるチャンク進捗永続化・設定ハッシュガード・`SIGTERM`/`SIGINT` グレースフル停止・`SIGKILL`/OOM 後の自動クラッシュリカバリを備えています。
 - **アトミック出力とディスク保護**: `.staging/<チャンクID>/` での `*.parquet.tmp` 書き出しと完了後アトミック移動に加え、ディスク空き容量ガード（閾値未満で安全停止）を搭載しています。
 - **決定論的な型マッピングと検証**: `ALL_TAB_COLUMNS` による事前型チェック（未対応型の拒否）、Parquet フッター件数照合、前後 `MIN`/`MAX` 比較、マニフェスト JSON 出力を行います。
+- **列選択・テーブル結合**: `columns` による抽出列の絞り込み・別名出力、および `joins`（`inner` / `left`）による構造化テーブル結合に対応しています。
 
 ---
 
@@ -138,8 +139,8 @@ batch_rows = 50000
 | `state_db_path` | `/var/lib/oracle2parquet/state.db` | 進捗管理用 SQLite DB のパス（ローカルディスク推奨） |
 | `parallelism` | `1` | レンジチャンク並列実行数（`1`〜`4` の整数） |
 | `fetch_size` | `10000` | Oracle カーソルのフェッチ行数（正の整数 `>= 1`） |
-| `batch_rows` | `100000` | Arrow バッチあたりの最大行数（正の整数 `>= 1`） |
-| `max_batch_bytes` | `67108864` (64 MiB) | Arrow バッチあたりの最大バイト数（正の整数 `>= 1`） |
+| `batch_rows` | `100000` | Arrow バッチあたりの最大行数（正の整数 `>= 1`、※予約設定: 現行は `fetch_size` 単位で直接ストリーミング書き出し） |
+| `max_batch_bytes` | `67108864` (64 MiB) | Arrow バッチあたりの最大バイト数（正の整数 `>= 1`、※予約設定: 現行のストリーミング書き出しでは未使用） |
 | `max_part_bytes` | `209715200` (200 MiB) | Parquet パートファイルのローテーションサイズ上限（正の整数 `>= 1`） |
 | `max_part_rows` | `1000000` | Parquet パートファイルあたりの最大行数（正の整数 `>= 1`） |
 | `disk_free_threshold_bytes` | `53687091200` (50 GiB) | ディスク空き容量ガードの閾値（バイト、非負整数 `>= 0`） |
@@ -155,9 +156,10 @@ batch_rows = 50000
 | :--- | :---: | :--- | :--- |
 | `owner` | ✅ | — | Oracle スキーマ名（大文字正規化、`.` / `"` / 改行 / NUL 不可） |
 | `table_name` | ✅ | — | Oracle テーブル名（大文字正規化、`.` / `"` / 改行 / NUL 不可） |
+| `alias` | — | `table_name` | SQL 結合／列参照用の主テーブルエイリアス（大文字正規化） |
 | `enabled` | — | `true` | `--table` 未指定時の抽出対象フラグ |
 | `mode` | — | `"full"` | 抽出モード（`"full"` または `"chunked"`） |
-| `split_key` | 条件付 | なし | `mode = "chunked"` 時の分割キー列名（大文字正規化、`.` / `"` / 改行 / NUL 不可） |
+| `split_key` | 条件付 | なし | `mode = "chunked"` 時の分割キー列名（`"COL"` または主テーブルエイリアス修飾 `"ALIAS.COL"`） |
 | `split_key_type` | 条件付 | なし | 分割キー型（`"int"` または `"datetime"`） |
 | `chunk_width` | 条件付 | なし | チャンク幅（`int`: 正の整数、`datetime`: `^\d+[dhms]$` 形式の期間文字列または正の整数秒） |
 | `range_start` | — | なし | `mode = "chunked"` 時の抽出下限（閉区間・片側指定可。`int`: 整数、`datetime`: naive な ISO-8601 文字列または TOML 日付/日時） |
@@ -165,7 +167,9 @@ batch_rows = 50000
 | `include_null_chunk` | — | `false` | `split_key IS NULL` 専用チャンクを生成するか（`mode = "chunked"` 専用） |
 | `verify_count` | — | `false` | テーブル完了時に `SELECT COUNT(*)` 突合を行うか |
 | `fetch_size` | — | `[global]` 継承 | テーブル単位のフェッチ行数上書き（正の整数 `>= 1`） |
-| `batch_rows` | — | `[global]` 継承 | テーブル単位の Arrow バッチ行数上書き（正の整数 `>= 1`） |
+| `batch_rows` | — | `[global]` 継承 | テーブル単位の Arrow バッチ行数上書き（正の整数 `>= 1`、※予約設定） |
+| `columns` | — | なし（主テーブル全列） | 抽出対象列リスト（`"COL"` / `"ALIAS.COL"` または `{ source = "...", alias = "..." }`） |
+| `joins` | — | なし | 構造化結合定義リスト（`type`, `owner`, `table_name`, `alias`, `on`） |
 
 #### 書式・制約の詳細
 
@@ -180,6 +184,33 @@ batch_rows = 50000
 - **`chunk_width`（`mode = "chunked"` 時必須）**:
   - **`split_key_type = "int"` の場合**: 正の整数（`> 0`）。例: `chunk_width = 10000`。
   - **`split_key_type = "datetime"` の場合**: 正規表現 `^\d+[dhms]$` に一致する期間文字列（大文字小文字不問。単位は `d`=日, `h`=時, `m`=分, `s`=秒、正の期間。例: `"1d"`, `"6h"`, `"30m"`, `"60s"`）、または正の整数秒（`> 0`、例: `86400`）。
+- **`columns` / `joins` / `alias`（列選択・構造化結合）**:
+  - **`alias`**: 主テーブルのエイリアスを指定します（省略時は大文字正規化した `table_name`）。結合先テーブルの `alias` との重複は不可です。
+  - **`joins`**: `[[tables.joins]]` 形式で `INNER` / `LEFT` 結合を定義します。各要素には `type`（`"inner"` または `"left"`）、`owner`、`table_name`、`alias`、`on`（`{ left = "ALIAS.COL", right = "ALIAS.COL" }` の配列）を指定します。`right` はその join 自身の `alias`、`left` は主テーブルまたは先行する join の `alias` を参照する必要があります。
+  - **`columns`**: 抽出する列を配列で指定します（省略時は主テーブルの全列）。各要素は `"COL"` / `"ALIAS.COL"` 文字列、または `{ source = "ALIAS.COL", alias = "OUTPUT_NAME" }` 形式で指定します（出力列名の重複は不可）。`columns` で除外された非抽出列に未対応型があってもエラーになりません（ただし結合キーと `split_key` は検証対象です）。`alias`・`columns`・`joins` は設定ハッシュ（`config_hash`）に含まれます。
+
+  ```toml
+  [[tables]]
+  owner = "APP"
+  table_name = "T_ORDERS"
+  alias = "O"
+  mode = "chunked"
+  split_key = "O.CREATED_AT"
+  split_key_type = "datetime"
+  chunk_width = "1d"
+  columns = [
+    "O.ORDER_ID",
+    "O.CREATED_AT",
+    { source = "C.CUSTOMER_NAME", alias = "CUSTOMER_NAME" },
+  ]
+
+  [[tables.joins]]
+  type = "left"
+  owner = "APP"
+  table_name = "M_CUSTOMERS"
+  alias = "C"
+  on = [{ left = "O.CUSTOMER_ID", right = "C.CUSTOMER_ID" }]
+  ```
 - **テーブル識別子（`--table` / `--reset-table`）**:
   - CLI 引数の `--table` と `--reset-table` は `<OWNER>.<TABLE_NAME>` 形式で指定します（大文字正規化、`.` で区切られた 2 要素のみ許容）。`--table` は複数回指定およびカンマ区切り（例: `--table APP.M_CUSTOMERS,APP.T_ORDERS`）が可能です。
 
@@ -284,7 +315,7 @@ uv run python verification/verify_cli.py
 # 全テストを実行（デフォルトでは E2E テスト `-m e2e` は除外されます）
 uv run pytest
 
-# E2E テストを実行（Oracle Free Docker コンテナが必要）
+# E2E テストを実行（Docker が必要。compose.yml を用いて使い捨て Oracle Free コンテナを自動起動）
 uv run pytest -m e2e tests/e2e/
 
 # レイヤーや機能単位でテストを実行
@@ -300,14 +331,15 @@ uv run python verification/check_guardrails.py
 
 ### 手動テスト用データセットの投入と実行
 
-リポジトリ同梱の [config.toml](config.toml) に対応した手動テスト用データ（`APP.M_CUSTOMERS`: 100 件、`APP.T_ORDERS`: 510 件 / うち `CREATED_AT IS NULL` 10 件）を Oracle DB へ投入して動作確認できます。
+同梱の [sample.credentials.env](sample.credentials.env) と上記の設定例をベースにローカル用の `credentials.env` / `config.toml` を作成し、手動テスト用データ（`APP.M_CUSTOMERS`: 100 件、`APP.T_ORDERS`: 510 件 / うち `CREATED_AT IS NULL` 10 件）を Oracle DB へ投入して動作確認できます（`credentials.env` と `config.toml` は `.gitignore` 対象です）。
 
 ```bash
-# 1. 接続環境変数を読み込み、テストデータを投入
+# 1. 接続環境変数ファイルを準備して読み込み、テストデータを投入
+cp sample.credentials.env credentials.env
 source credentials.env
 uv run python scripts/seed_manual_test.py
 
-# 2. 事前検証と抽出の実行
+# 2. 事前検証と抽出の実行（上記設定例をもとにローカルの config.toml を作成済みとする）
 uv run oracle2parquet --config config.toml --validate
 uv run oracle2parquet --config config.toml
 
