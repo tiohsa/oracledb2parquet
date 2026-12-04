@@ -32,6 +32,7 @@ from oracle2parquet.domain.ports import (
     ChunkReaderPort,
     ChunkStateRecord,
     ChunkWriteRequest,
+    ChunkWriteResult,
     DiskSpaceMonitorPort,
     ParquetWriterPort,
     StateRepositoryPort,
@@ -292,20 +293,46 @@ class ExtractTableUseCase:
         self._deps.state_repo.mark_chunk_failed(table_id, chunk_id, str(exc))
         return False
 
-    def _run_single_attempt(
-        self, request: ExtractTableInput, chunk: ChunkSpec, tracker: _ProgressTracker
-    ) -> None:
-        table_id = request.table.identifier
-        started_at = time.monotonic()
-        self._deps.state_repo.mark_chunk_running(table_id, chunk.chunk_id)
-        write_request = ChunkWriteRequest(
-            table=table_id,
+    @staticmethod
+    def _build_write_request(
+        request: ExtractTableInput, chunk: ChunkSpec
+    ) -> ChunkWriteRequest:
+        return ChunkWriteRequest(
+            table=request.table.identifier,
             chunk=chunk,
             schema=request.arrow_schema,
             output_dir=request.output_dir,
             max_part_rows=request.max_part_rows,
             max_part_bytes=request.max_part_bytes,
         )
+
+    def _log_chunk_completed(
+        self,
+        chunk_id: str,
+        tracker: _ProgressTracker,
+        write_result: ChunkWriteResult,
+        started_at: float,
+    ) -> None:
+        done = tracker.increment()
+        elapsed = time.monotonic() - started_at
+        self._log(
+            logging.INFO,
+            "[%d/%d] chunk %s completed: rows=%d files=%d elapsed=%.2fs",
+            done,
+            tracker.total,
+            chunk_id,
+            write_result.row_count,
+            len(write_result.files),
+            elapsed,
+        )
+
+    def _run_single_attempt(
+        self, request: ExtractTableInput, chunk: ChunkSpec, tracker: _ProgressTracker
+    ) -> None:
+        table_id = request.table.identifier
+        started_at = time.monotonic()
+        self._deps.state_repo.mark_chunk_running(table_id, chunk.chunk_id)
+        write_request = self._build_write_request(request, chunk)
         try:
             raw_batches = self._deps.chunk_reader.read_chunk(
                 table_id, request.columns, chunk, request.fetch_size
@@ -318,18 +345,7 @@ class ExtractTableUseCase:
             self._deps.state_repo.mark_chunk_completed(
                 table_id, chunk.chunk_id, write_result
             )
-            done = tracker.increment()
-            elapsed = time.monotonic() - started_at
-            self._log(
-                logging.INFO,
-                "[%d/%d] chunk %s completed: rows=%d files=%d elapsed=%.2fs",
-                done,
-                tracker.total,
-                chunk.chunk_id,
-                write_result.row_count,
-                len(write_result.files),
-                elapsed,
-            )
+            self._log_chunk_completed(chunk.chunk_id, tracker, write_result, started_at)
         finally:
             self._deps.parquet_writer.release_memory()
 

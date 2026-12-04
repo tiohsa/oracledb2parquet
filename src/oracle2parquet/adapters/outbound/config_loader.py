@@ -282,10 +282,7 @@ def _parse_joins(raw_joins: Any) -> tuple[JoinConfig, ...]:
     return tuple(_parse_join_entry(item) for item in raw_joins)
 
 
-def _parse_table_entry(entry: Any) -> TableConfig:
-    if not isinstance(entry, dict):
-        raise ConfigurationError("each [[tables]] entry must be a TOML table")
-    _validate_allowed_keys(entry, _ALLOWED_TABLE_KEYS, "table")
+def _parse_table_identity(entry: Mapping[str, Any]) -> tuple[str, str, str | None]:
     owner = entry.get("owner")
     table_name = entry.get("table_name")
     if not isinstance(owner, str) or not isinstance(table_name, str):
@@ -293,21 +290,43 @@ def _parse_table_entry(entry: Any) -> TableConfig:
     raw_alias = entry.get("alias")
     if raw_alias is not None and not isinstance(raw_alias, str):
         raise ConfigurationError("table alias must be a string")
+    return owner, table_name, raw_alias
 
-    raw_mode = entry.get("mode", "full")
-    if raw_mode not in ("full", "chunked"):
-        raise ConfigurationError(f"invalid table mode {raw_mode!r}")
-    mode = cast(ExtractionMode, raw_mode)
 
-    raw_split_type = entry.get("split_key_type")
-    if raw_split_type is not None and raw_split_type not in ("int", "datetime"):
-        raise ConfigurationError(f"invalid split_key_type {raw_split_type!r}")
-    split_key_type = cast(SplitKeyType | None, raw_split_type)
+def _parse_literal_option(
+    raw_value: Any,
+    allowed: tuple[str, ...],
+    label: str,
+    *,
+    allow_none: bool = False,
+) -> str | None:
+    if raw_value is None and allow_none:
+        return None
+    if raw_value not in allowed:
+        raise ConfigurationError(f"invalid {label} {raw_value!r}")
+    return cast(str, raw_value)
+
+
+def _parse_table_entry(entry: Any) -> TableConfig:
+    if not isinstance(entry, dict):
+        raise ConfigurationError("each [[tables]] entry must be a TOML table")
+    _validate_allowed_keys(entry, _ALLOWED_TABLE_KEYS, "table")
+    owner, table_name, alias = _parse_table_identity(entry)
+    mode = cast(
+        ExtractionMode,
+        _parse_literal_option(entry.get("mode", "full"), ("full", "chunked"), "table mode"),
+    )
+    split_key_type = cast(
+        SplitKeyType | None,
+        _parse_literal_option(
+            entry.get("split_key_type"), ("int", "datetime"), "split_key_type", allow_none=True
+        ),
+    )
 
     return TableConfig(
         owner=owner,
         table_name=table_name,
-        alias=raw_alias,
+        alias=alias,
         enabled=bool(entry.get("enabled", True)),
         mode=mode,
         split_key=entry.get("split_key"),

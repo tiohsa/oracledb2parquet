@@ -30,7 +30,7 @@ from oracle2parquet.application.manifest import (
     VerifyAndPublishManifestUseCase,
     append_ready_chunk_files,
 )
-from oracle2parquet.application.planning import PlanTableInput, PlanTableUseCase
+from oracle2parquet.application.planning import PlanTableInput, PlanTableOutput, PlanTableUseCase
 from oracle2parquet.domain.config import AppConfig, TableConfig
 from oracle2parquet.domain.errors import (
     ConfigHashMismatchError,
@@ -94,12 +94,7 @@ class _ResolvedPorts:
     stop_coordinator: StopCoordinator
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level CLI argument parser per SPEC.md section 6.1."""
-    parser = _SpecArgumentParser(
-        prog="oracle2parquet",
-        description="Extract Oracle 19c tables into Snowflake-ready Apache Parquet files.",
-    )
+def _register_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--config",
         type=Path,
@@ -135,6 +130,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override configured log level",
     )
     parser.add_argument("--version", action="version", version="oracle2parquet 0.1.0")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level CLI argument parser per SPEC.md section 6.1."""
+    parser = _SpecArgumentParser(
+        prog="oracle2parquet",
+        description="Extract Oracle 19c tables into Snowflake-ready Apache Parquet files.",
+    )
+    _register_cli_arguments(parser)
     return parser
 
 
@@ -313,6 +317,43 @@ class _TableExtractionContext:
     logger: logging.Logger
 
 
+def _build_extract_input(
+    table_cfg: TableConfig,
+    planned: PlanTableOutput,
+    app_config: AppConfig,
+) -> ExtractTableInput:
+    return ExtractTableInput(
+        table=table_cfg,
+        columns=planned.columns,
+        arrow_schema=planned.arrow_schema,
+        chunk_plan=planned.chunk_plan,
+        output_dir=app_config.output_dir,
+        parallelism=app_config.parallelism,
+        fetch_size=app_config.effective_fetch_size(table_cfg),
+        batch_rows=app_config.effective_batch_rows(table_cfg),
+        max_part_rows=app_config.max_part_rows,
+        max_part_bytes=app_config.max_part_bytes,
+        disk_free_threshold_bytes=app_config.disk_free_threshold_bytes,
+        max_retries=app_config.max_retries,
+        retry_backoff_seconds=app_config.retry_backoff_seconds,
+    )
+
+
+def _notify_new_ready_chunks(
+    ctx: _TableExtractionContext,
+    table_cfg: TableConfig,
+    prior_completed: set[str],
+) -> None:
+    for chunk_state in ctx.repo.list_chunks(table_cfg.identifier):
+        if chunk_state.chunk.chunk_id not in prior_completed and chunk_state.files:
+            append_ready_chunk_files(
+                ctx.app_config.output_dir,
+                table_cfg.identifier,
+                chunk_state.chunk.chunk_id,
+                chunk_state.files,
+            )
+
+
 def _extract_single_table(table_cfg: TableConfig, ctx: _TableExtractionContext) -> None:
     app_config = ctx.app_config
     started = time.monotonic()
@@ -326,30 +367,9 @@ def _extract_single_table(table_cfg: TableConfig, ctx: _TableExtractionContext) 
         if c.status == "completed"
     }
     extract_out = ctx.extract_use_case.execute(
-        ExtractTableInput(
-            table=table_cfg,
-            columns=planned.columns,
-            arrow_schema=planned.arrow_schema,
-            chunk_plan=planned.chunk_plan,
-            output_dir=app_config.output_dir,
-            parallelism=app_config.parallelism,
-            fetch_size=app_config.effective_fetch_size(table_cfg),
-            batch_rows=app_config.effective_batch_rows(table_cfg),
-            max_part_rows=app_config.max_part_rows,
-            max_part_bytes=app_config.max_part_bytes,
-            disk_free_threshold_bytes=app_config.disk_free_threshold_bytes,
-            max_retries=app_config.max_retries,
-            retry_backoff_seconds=app_config.retry_backoff_seconds,
-        )
+        _build_extract_input(table_cfg, planned, app_config)
     )
-    for chunk_state in ctx.repo.list_chunks(table_cfg.identifier):
-        if chunk_state.chunk.chunk_id not in prior_completed and chunk_state.files:
-            append_ready_chunk_files(
-                app_config.output_dir,
-                table_cfg.identifier,
-                chunk_state.chunk.chunk_id,
-                chunk_state.files,
-            )
+    _notify_new_ready_chunks(ctx, table_cfg, prior_completed)
     manifest_out = ctx.manifest_use_case.execute(
         VerifyAndPublishManifestInput(
             table=table_cfg,
@@ -375,6 +395,39 @@ def _extract_single_table(table_cfg: TableConfig, ctx: _TableExtractionContext) 
         )
 
 
+def _build_extraction_context(
+    app_config: AppConfig,
+    repo: SqliteStateRepository,
+    ports: _ResolvedPorts,
+    verify_count: bool,
+    logger: logging.Logger,
+) -> _TableExtractionContext:
+    return _TableExtractionContext(
+        app_config=app_config,
+        repo=repo,
+        planner=PlanTableUseCase(ports.schema_catalog, ports.min_max_provider),
+        extract_use_case=ExtractTableUseCase(
+            ExtractTableDeps(
+                state_repo=repo,
+                chunk_reader=ports.chunk_reader,
+                parquet_writer=ports.parquet_writer,
+                disk_monitor=ports.disk_monitor,
+                backoff=ports.backoff,
+                stop_controller=ports.stop_coordinator,
+                chunk_cleaner=FsChunkCleaner(),
+                logger=logger,
+            )
+        ),
+        manifest_use_case=VerifyAndPublishManifestUseCase(
+            state_repository=repo,
+            min_max_provider=ports.min_max_provider,
+            chunk_reader=ports.chunk_reader,
+        ),
+        verify_count=verify_count,
+        logger=logger,
+    )
+
+
 def _run_extract(
     app_config: AppConfig,
     tables: tuple[TableConfig, ...],
@@ -384,34 +437,10 @@ def _run_extract(
 ) -> int:
     run_started = time.monotonic()
     ports.disk_monitor.ensure_free_space(app_config.output_dir, _required_free_bytes(app_config))
-    planner = PlanTableUseCase(ports.schema_catalog, ports.min_max_provider)
     restore_signals = ports.stop_coordinator.install_signal_handlers()
     try:
         with SqliteStateRepository(app_config.state_db_path) as repo:
-            ctx = _TableExtractionContext(
-                app_config=app_config,
-                repo=repo,
-                planner=planner,
-                extract_use_case=ExtractTableUseCase(
-                    ExtractTableDeps(
-                        state_repo=repo,
-                        chunk_reader=ports.chunk_reader,
-                        parquet_writer=ports.parquet_writer,
-                        disk_monitor=ports.disk_monitor,
-                        backoff=ports.backoff,
-                        stop_controller=ports.stop_coordinator,
-                        chunk_cleaner=FsChunkCleaner(),
-                        logger=logger,
-                    )
-                ),
-                manifest_use_case=VerifyAndPublishManifestUseCase(
-                    state_repository=repo,
-                    min_max_provider=ports.min_max_provider,
-                    chunk_reader=ports.chunk_reader,
-                ),
-                verify_count=verify_count,
-                logger=logger,
-            )
+            ctx = _build_extraction_context(app_config, repo, ports, verify_count, logger)
             for table_cfg in tables:
                 _extract_single_table(table_cfg, ctx)
     finally:

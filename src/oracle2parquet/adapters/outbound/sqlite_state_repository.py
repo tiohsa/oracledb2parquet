@@ -157,6 +157,49 @@ def _row_to_chunk_state(
     )
 
 
+_INSERT_TABLE_RUN_SQL = """
+INSERT INTO table_runs (
+    owner, table_name, config_hash, status,
+    initial_min, initial_max, started_at, finished_at
+) VALUES (?, ?, ?, 'running', ?, ?, ?, NULL)
+"""
+
+_INSERT_CHUNK_SQL = """
+INSERT INTO chunks (
+    owner, table_name, chunk_id, chunk_kind,
+    range_start, range_end, is_final,
+    status, row_count, error_message, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?)
+"""
+
+
+def _table_run_insert_params(plan: ChunkPlan, started_at: str) -> tuple[object, ...]:
+    return (
+        plan.table.owner,
+        plan.table.table_name,
+        plan.config_hash,
+        _encode_boundary(plan.initial_min),
+        _encode_boundary(plan.initial_max),
+        started_at,
+    )
+
+
+def _chunk_insert_rows(plan: ChunkPlan, updated_at: str) -> list[tuple[object, ...]]:
+    return [
+        (
+            plan.table.owner,
+            plan.table.table_name,
+            chunk.chunk_id,
+            chunk.kind,
+            _encode_boundary(chunk.start),
+            _encode_boundary(chunk.end),
+            1 if chunk.is_final else 0,
+            updated_at,
+        )
+        for chunk in plan.chunks
+    ]
+
+
 class SqliteStateRepository:
     """StateRepositoryPort backed by local SQLite (WAL + single-writer mutex)."""
 
@@ -231,44 +274,8 @@ class SqliteStateRepository:
 
     def _insert_plan(self, plan: ChunkPlan, now: str) -> None:
         with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO table_runs (
-                    owner, table_name, config_hash, status,
-                    initial_min, initial_max, started_at, finished_at
-                ) VALUES (?, ?, ?, 'running', ?, ?, ?, NULL)
-                """,
-                (
-                    plan.table.owner,
-                    plan.table.table_name,
-                    plan.config_hash,
-                    _encode_boundary(plan.initial_min),
-                    _encode_boundary(plan.initial_max),
-                    now,
-                ),
-            )
-            self._conn.executemany(
-                """
-                INSERT INTO chunks (
-                    owner, table_name, chunk_id, chunk_kind,
-                    range_start, range_end, is_final,
-                    status, row_count, error_message, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?)
-                """,
-                [
-                    (
-                        plan.table.owner,
-                        plan.table.table_name,
-                        chunk.chunk_id,
-                        chunk.kind,
-                        _encode_boundary(chunk.start),
-                        _encode_boundary(chunk.end),
-                        1 if chunk.is_final else 0,
-                        now,
-                    )
-                    for chunk in plan.chunks
-                ],
-            )
+            self._conn.execute(_INSERT_TABLE_RUN_SQL, _table_run_insert_params(plan, now))
+            self._conn.executemany(_INSERT_CHUNK_SQL, _chunk_insert_rows(plan, now))
 
     def list_chunks(self, table: TableIdentifier) -> tuple[ChunkStateRecord, ...]:
         """Return all persisted chunks and their current states for a table."""

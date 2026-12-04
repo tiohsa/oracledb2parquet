@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal, TypeGuard
 
-from oracle2parquet.domain.config import ExtractionMode, TableConfig
+from oracle2parquet.domain.config import ColumnSelection, ExtractionMode, JoinConfig, TableConfig
 from oracle2parquet.domain.errors import ConfigurationError, DomainError, MaxChunksExceededError
 from oracle2parquet.domain.schema import TableIdentifier
 
@@ -73,6 +73,38 @@ def _serialize_boundary(value: BoundaryValue | None) -> int | str | None:
     return value
 
 
+def _serialize_columns(columns: tuple[ColumnSelection, ...]) -> list[dict[str, str | None]]:
+    return [
+        {
+            "source_alias": col.source_alias,
+            "source_column": col.source_column,
+            "output_name": col.output_name,
+        }
+        for col in columns
+    ]
+
+
+def _serialize_joins(joins: tuple[JoinConfig, ...]) -> list[dict[str, object]]:
+    return [
+        {
+            "type": join.join_type,
+            "owner": join.owner,
+            "table_name": join.table_name,
+            "alias": join.alias,
+            "on": [
+                {
+                    "left_alias": cond.left_alias,
+                    "left_column": cond.left_column,
+                    "right_alias": cond.right_alias,
+                    "right_column": cond.right_column,
+                }
+                for cond in join.on
+            ],
+        }
+        for join in joins
+    ]
+
+
 def compute_table_config_hash(table: TableConfig) -> str:
     """Compute a deterministic SHA-256 hash of chunking-relevant table configuration."""
     payload: dict[str, object] = {
@@ -89,33 +121,9 @@ def compute_table_config_hash(table: TableConfig) -> str:
     if table.alias is not None:
         payload["alias"] = table.alias
     if table.columns:
-        payload["columns"] = [
-            {
-                "source_alias": col.source_alias,
-                "source_column": col.source_column,
-                "output_name": col.output_name,
-            }
-            for col in table.columns
-        ]
+        payload["columns"] = _serialize_columns(table.columns)
     if table.joins:
-        payload["joins"] = [
-            {
-                "type": join.join_type,
-                "owner": join.owner,
-                "table_name": join.table_name,
-                "alias": join.alias,
-                "on": [
-                    {
-                        "left_alias": cond.left_alias,
-                        "left_column": cond.left_column,
-                        "right_alias": cond.right_alias,
-                        "right_column": cond.right_column,
-                    }
-                    for cond in join.on
-                ],
-            }
-            for join in table.joins
-        ]
+        payload["joins"] = _serialize_joins(table.joins)
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -189,18 +197,28 @@ def _build_range_chunks(
     )
 
 
-def _build_full_plan(table: TableConfig, config_hash: str) -> ChunkPlan:
-    full_chunk = ChunkSpec(chunk_id="full", kind="full", start=None, end=None, is_final=True)
+def _build_verified_chunk_plan(
+    table: TableConfig,
+    config_hash: str,
+    chunks: tuple[ChunkSpec, ...],
+    initial_min: BoundaryValue | None = None,
+    initial_max: BoundaryValue | None = None,
+) -> ChunkPlan:
     plan = ChunkPlan(
         table=table.identifier,
         config_hash=config_hash,
-        mode="full",
-        initial_min=None,
-        initial_max=None,
-        chunks=(full_chunk,),
+        mode=table.mode,
+        initial_min=initial_min,
+        initial_max=initial_max,
+        chunks=chunks,
     )
     verify_chunk_continuity(plan)
     return plan
+
+
+def _build_full_plan(table: TableConfig, config_hash: str) -> ChunkPlan:
+    full_chunk = ChunkSpec(chunk_id="full", kind="full", start=None, end=None, is_final=True)
+    return _build_verified_chunk_plan(table, config_hash, (full_chunk,))
 
 
 def _build_chunked_plan(
@@ -220,16 +238,7 @@ def _build_chunked_plan(
             raise MaxChunksExceededError(
                 f"planned chunk count {len(null_suffix)} exceeds max_chunks limit {max_chunks}"
             )
-        plan = ChunkPlan(
-            table=table.identifier,
-            config_hash=config_hash,
-            mode="chunked",
-            initial_min=None,
-            initial_max=None,
-            chunks=null_suffix,
-        )
-        verify_chunk_continuity(plan)
-        return plan
+        return _build_verified_chunk_plan(table, config_hash, null_suffix)
 
     if min_val is None or max_val is None:
         raise ConfigurationError(
@@ -243,16 +252,9 @@ def _build_chunked_plan(
         )
 
     range_chunks = _build_range_chunks(table, min_val, max_val, max_range_chunks)
-    plan = ChunkPlan(
-        table=table.identifier,
-        config_hash=config_hash,
-        mode="chunked",
-        initial_min=min_val,
-        initial_max=max_val,
-        chunks=(*range_chunks, *null_suffix),
+    return _build_verified_chunk_plan(
+        table, config_hash, (*range_chunks, *null_suffix), min_val, max_val
     )
-    verify_chunk_continuity(plan)
-    return plan
 
 
 def build_chunk_plan(

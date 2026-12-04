@@ -119,27 +119,31 @@ def _collect_left_nullable_aliases(joins: tuple[JoinConfig, ...]) -> set[str]:
     return left_nullable
 
 
-def _resolve_projected_columns(
+def _project_default_columns(
     table: TableConfig,
     main_columns: tuple[ColumnSpec, ...],
+) -> tuple[ColumnSpec, ...]:
+    if not table.joins:
+        return main_columns
+    return tuple(
+        ColumnSpec(
+            name=col.name,
+            data_type=col.data_type,
+            precision=col.precision,
+            scale=col.scale,
+            nullable=col.nullable,
+            source_alias=table.effective_alias,
+            source_name=col.name,
+        )
+        for col in main_columns
+    )
+
+
+def _project_selected_columns(
+    table: TableConfig,
     alias_map: dict[str, dict[str, ColumnSpec]],
 ) -> tuple[ColumnSpec, ...]:
     has_joins = bool(table.joins)
-    if not table.columns:
-        if not has_joins:
-            return main_columns
-        return tuple(
-            ColumnSpec(
-                name=col.name,
-                data_type=col.data_type,
-                precision=col.precision,
-                scale=col.scale,
-                nullable=col.nullable,
-                source_alias=table.effective_alias,
-                source_name=col.name,
-            )
-            for col in main_columns
-        )
     left_nullable = _collect_left_nullable_aliases(table.joins)
     projected: list[ColumnSpec] = []
     for sel in table.columns:
@@ -161,6 +165,16 @@ def _resolve_projected_columns(
             )
         )
     return tuple(projected)
+
+
+def _resolve_projected_columns(
+    table: TableConfig,
+    main_columns: tuple[ColumnSpec, ...],
+    alias_map: dict[str, dict[str, ColumnSpec]],
+) -> tuple[ColumnSpec, ...]:
+    if not table.columns:
+        return _project_default_columns(table, main_columns)
+    return _project_selected_columns(table, alias_map)
 
 
 class PlanTableUseCase:
