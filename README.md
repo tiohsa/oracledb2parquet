@@ -188,6 +188,10 @@ batch_rows = 50000
   - **`alias`**: 主テーブルのエイリアスを指定します（省略時は大文字正規化した `table_name`）。結合先テーブルの `alias` との重複は不可です。
   - **`joins`**: `[[tables.joins]]` 形式で `INNER` / `LEFT` 結合を定義します。各要素には `type`（`"inner"` または `"left"`）、`owner`、`table_name`、`alias`、`on`（`{ left = "ALIAS.COL", right = "ALIAS.COL" }` の配列）を指定します。`right` はその join 自身の `alias`、`left` は主テーブルまたは先行する join の `alias` を参照する必要があります。
   - **`columns`**: 抽出する列を配列で指定します（省略時は主テーブルの全列）。各要素は `"COL"` / `"ALIAS.COL"` 文字列、または `{ source = "ALIAS.COL", alias = "OUTPUT_NAME" }` 形式で指定します（出力列名の重複は不可）。`columns` で除外された非抽出列に未対応型があってもエラーになりません（ただし結合キーと `split_key` は検証対象です）。`alias`・`columns`・`joins` は設定ハッシュ（`config_hash`）に含まれます。
+  - **複数テーブル定義と記述順の制約**:
+    - 1 つの TOML ファイルに複数の `[[tables]]` を定義できます（記述順に 1 テーブルずつ抽出され、出力ディレクトリ・SQLite 状態・`config_hash`・マニフェストは主テーブル単位で独立管理されます）。ただし、同一の `owner` + `table_name` を重複定義することはできません（同一主テーブルで異なる `joins` パターンを出したい場合は設定ファイルを分けてください）。
+    - **TOML 構文上の位置**: `[[tables.joins]]` は**直前に定義された `[[tables]]`** に紐づくため、必ず対象の `[[tables]]` の直後（次の `[[tables]]` が始まる前）に記述してください（または `[[tables]]` 内にインライン配列 `joins = [...]` で記述します）。
+    - **`[[tables.joins]]` の並び順**: 記述した順番で `INNER JOIN` / `LEFT JOIN` が展開され、`on.left` は主テーブルまたは**それより前に定義済みの `join` の `alias`** のみ参照できます（前方参照はエラー）。また `split_key` に指定できるのは主テーブルの列のみです。
 
   ```toml
   [[tables]]
@@ -204,12 +208,17 @@ batch_rows = 50000
     { source = "C.CUSTOMER_NAME", alias = "CUSTOMER_NAME" },
   ]
 
-  [[tables.joins]]
+  [[tables.joins]] # 直前の [[tables]] (T_ORDERS) に紐づく
   type = "left"
   owner = "APP"
   table_name = "M_CUSTOMERS"
   alias = "C"
   on = [{ left = "O.CUSTOMER_ID", right = "C.CUSTOMER_ID" }]
+
+  [[tables]]
+  owner = "APP"
+  table_name = "M_PRODUCTS"
+  mode = "full"
   ```
 - **テーブル識別子（`--table` / `--reset-table`）**:
   - CLI 引数の `--table` と `--reset-table` は `<OWNER>.<TABLE_NAME>` 形式で指定します（大文字正規化、`.` で区切られた 2 要素のみ許容）。`--table` は複数回指定およびカンマ区切り（例: `--table APP.M_CUSTOMERS,APP.T_ORDERS`）が可能です。
