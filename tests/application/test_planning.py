@@ -16,7 +16,7 @@ from oracle2parquet.adapters.outbound.in_memory_planning import (
 )
 from oracle2parquet.application.planning import PlanTableInput, PlanTableUseCase
 from oracle2parquet.domain.chunking import ChunkSpec
-from oracle2parquet.domain.config import TableConfig
+from oracle2parquet.domain.config import ColumnSelection, JoinCondition, JoinConfig, TableConfig
 from oracle2parquet.domain.errors import (
     ConfigurationError,
     DomainError,
@@ -237,3 +237,133 @@ def test_planning_rejects_incompatible_split_key_types(
     expected = re.escape(f"incompatible type {expected_logical_type!r}")
     with pytest.raises(ConfigurationError, match=expected):
         use_case.execute(PlanTableInput(table=table, max_chunks=10))
+
+
+def _joined_orders_catalog() -> InMemoryPlanningSchemaCatalog:
+    return InMemoryPlanningSchemaCatalog(
+        {
+            TableIdentifier("SALES", "ORDERS"): (
+                ColumnSpec("id", "NUMBER", 18, 0),
+                ColumnSpec("cid", "NUMBER", 18, 0),
+                ColumnSpec("raw_doc", "CLOB"),
+            ),
+            TableIdentifier("SALES", "CUSTOMERS"): (
+                ColumnSpec("id", "NUMBER", 18, 0),
+                ColumnSpec("tid", "NUMBER", 18, 0),
+                ColumnSpec("name", "VARCHAR2", nullable=False),
+            ),
+            TableIdentifier("SALES", "TIERS"): (
+                ColumnSpec("id", "NUMBER", 18, 0),
+                ColumnSpec("label", "VARCHAR2", nullable=False),
+            ),
+        }
+    )
+
+
+def test_planning_projects_joined_columns_and_allows_unprojected_clob() -> None:
+    orders_id = TableIdentifier("SALES", "ORDERS")
+    table = TableConfig(
+        owner="sales",
+        table_name="orders",
+        alias="o",
+        mode="chunked",
+        split_key="o.id",
+        split_key_type="int",
+        chunk_width=10,
+        joins=(
+            JoinConfig("left", "sales", "customers", "c", (JoinCondition("o", "cid", "c", "id"),)),
+            JoinConfig("inner", "sales", "tiers", "t", (JoinCondition("c", "tid", "t", "id"),)),
+        ),
+        columns=(
+            ColumnSelection("c", "name", "customer_name"),
+            ColumnSelection("t", "label", "tier_label"),
+        ),
+    )
+    min_max = InMemoryMinMaxProvider({(orders_id, "ID"): (1, 10)})
+    result = PlanTableUseCase(_joined_orders_catalog(), min_max).execute(
+        PlanTableInput(table=table, max_chunks=10)
+    )
+
+    assert [c.name for c in result.columns] == ["CUSTOMER_NAME", "TIER_LABEL"]
+    assert [(c.source_alias, c.source_name) for c in result.columns] == [
+        ("C", "NAME"),
+        ("T", "LABEL"),
+    ]
+    assert all(c.nullable for c in result.columns)
+    assert [name for name, _ in result.arrow_schema] == ["CUSTOMER_NAME", "TIER_LABEL"]
+
+
+def test_planning_defaults_to_main_columns_with_alias_when_joins_omits_columns() -> None:
+    orders_id = TableIdentifier("SALES", "ORDERS")
+    cust_id = TableIdentifier("SALES", "CUSTOMERS")
+    table = TableConfig(
+        owner="sales",
+        table_name="orders",
+        alias="o",
+        joins=(
+            JoinConfig("inner", "sales", "customers", "c", (JoinCondition("o", "cid", "c", "id"),)),
+        ),
+    )
+    catalog = InMemoryPlanningSchemaCatalog(
+        {
+            orders_id: (ColumnSpec("id", "NUMBER", 18, 0), ColumnSpec("cid", "NUMBER", 18, 0)),
+            cust_id: (ColumnSpec("id", "NUMBER", 18, 0),),
+        }
+    )
+    result = PlanTableUseCase(catalog, InMemoryMinMaxProvider({})).execute(
+        PlanTableInput(table=table, max_chunks=10)
+    )
+
+    assert [c.name for c in result.columns] == ["ID", "CID"]
+    assert all(c.source_alias == "O" for c in result.columns)
+
+
+def test_planning_rejects_missing_join_table_columns_and_unsupported_join_keys() -> None:
+    orders_id = TableIdentifier("SALES", "ORDERS")
+    cust_id = TableIdentifier("SALES", "CUSTOMERS")
+    join = JoinConfig("inner", "sales", "customers", "c", (JoinCondition("o", "cid", "c", "id"),))
+    table = TableConfig(owner="sales", table_name="orders", alias="o", joins=(join,))
+    num_col = ColumnSpec("id", "NUMBER", 18, 0)
+    cid_col = ColumnSpec("cid", "NUMBER", 18, 0)
+    other_col = ColumnSpec("other", "NUMBER", 18, 0)
+
+    missing_join_tbl = InMemoryPlanningSchemaCatalog({orders_id: (cid_col,)})
+    with pytest.raises(DomainError, match=r"SALES\.CUSTOMERS.*does not exist"):
+        PlanTableUseCase(missing_join_tbl, InMemoryMinMaxProvider({})).execute(
+            PlanTableInput(table=table, max_chunks=10)
+        )
+
+    missing_left = InMemoryPlanningSchemaCatalog({orders_id: (other_col,), cust_id: (num_col,)})
+    with pytest.raises(ConfigurationError, match=re.escape("column O.CID not found")):
+        PlanTableUseCase(missing_left, InMemoryMinMaxProvider({})).execute(
+            PlanTableInput(table=table, max_chunks=10)
+        )
+
+    missing_right = InMemoryPlanningSchemaCatalog({orders_id: (cid_col,), cust_id: (other_col,)})
+    with pytest.raises(ConfigurationError, match=re.escape("column C.ID not found")):
+        PlanTableUseCase(missing_right, InMemoryMinMaxProvider({})).execute(
+            PlanTableInput(table=table, max_chunks=10)
+        )
+
+    bad_key_type = InMemoryPlanningSchemaCatalog(
+        {orders_id: (ColumnSpec("cid", "CLOB"),), cust_id: (num_col,)}
+    )
+    with pytest.raises(UnsupportedOracleTypeError, match="unsupported Oracle type 'CLOB'"):
+        PlanTableUseCase(bad_key_type, InMemoryMinMaxProvider({})).execute(
+            PlanTableInput(table=table, max_chunks=10)
+        )
+
+
+def test_planning_rejects_unknown_selected_column() -> None:
+    orders_id = TableIdentifier("SALES", "ORDERS")
+    table = TableConfig(
+        owner="sales",
+        table_name="orders",
+        columns=(ColumnSelection(None, "missing_col", "missing_col"),),
+    )
+    catalog = InMemoryPlanningSchemaCatalog({orders_id: (ColumnSpec("id", "NUMBER", 18, 0),)})
+
+    with pytest.raises(ConfigurationError, match=re.escape("column ORDERS.MISSING_COL not found")):
+        PlanTableUseCase(catalog, InMemoryMinMaxProvider({})).execute(
+            PlanTableInput(table=table, max_chunks=10)
+        )

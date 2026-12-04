@@ -15,7 +15,7 @@ from typing import Any, TypedDict, Unpack, cast
 import oracledb
 
 from oracle2parquet.domain.chunking import BoundaryValue, ChunkSpec
-from oracle2parquet.domain.config import OracleCredentials
+from oracle2parquet.domain.config import JoinConfig, OracleCredentials, TableConfig
 from oracle2parquet.domain.errors import (
     InvalidTableNameError,
     PermanentOracleError,
@@ -109,14 +109,72 @@ def escape_oracle_identifier(name: str) -> str:
     return f'"{normalized}"'
 
 
+@dataclass(frozen=True, slots=True)
+class ChunkQueryOptions:
+    """Optional JOIN and split-key projection settings for chunk SQL generation."""
+
+    table_alias: str | None = None
+    joins: tuple[JoinConfig, ...] = ()
+    allow_unprojected_split_key: bool = False
+
+
 def _escape_qualified_table(table: TableIdentifier) -> str:
     return f"{escape_oracle_identifier(table.owner)}.{escape_oracle_identifier(table.table_name)}"
 
 
-def _build_select_sql(projection: str, table: TableIdentifier, where_clause: str = "") -> str:
+def _build_from_clause(
+    table: TableIdentifier,
+    table_alias: str | None = None,
+    joins: tuple[JoinConfig, ...] = (),
+) -> str:
     qualified = _escape_qualified_table(table)
-    parts = ("SELECT", projection, "FROM", qualified)
+    if not joins:
+        return qualified
+    main_alias = escape_oracle_identifier(table_alias or table.table_name)
+    clauses = [f"{qualified} {main_alias}"]
+    for join in joins:
+        keyword = "INNER JOIN" if join.join_type == "inner" else "LEFT JOIN"
+        join_table = _escape_qualified_table(join.identifier)
+        join_alias = escape_oracle_identifier(join.alias)
+        on_preds = " AND ".join(
+            f"{escape_oracle_identifier(c.left_alias)}.{escape_oracle_identifier(c.left_column)}"
+            f" = "
+            f"{escape_oracle_identifier(c.right_alias)}.{escape_oracle_identifier(c.right_column)}"
+            for c in join.on
+        )
+        clauses.append(f"{keyword} {join_table} {join_alias} ON {on_preds}")
+    return " ".join(clauses)
+
+
+def _build_select_sql(projection: str, from_clause: str, where_clause: str = "") -> str:
+    parts = ("SELECT", projection, "FROM", from_clause)
     return " ".join((*parts, where_clause)) if where_clause else " ".join(parts)
+
+
+def _format_column_expr(col: ColumnSpec) -> str:
+    src_name = col.source_name or col.name
+    col_expr = escape_oracle_identifier(src_name)
+    if col.source_alias is not None:
+        col_expr = f"{escape_oracle_identifier(col.source_alias)}.{col_expr}"
+    if col.name != src_name:
+        return f"{col_expr} AS {escape_oracle_identifier(col.name)}"
+    return col_expr
+
+
+def _build_projection_list(columns: tuple[ColumnSpec, ...]) -> str:
+    return ", ".join(_format_column_expr(col) for col in columns)
+
+
+def _escape_split_key(
+    split_key: str,
+    table: TableIdentifier,
+    table_alias: str | None = None,
+    joins: tuple[JoinConfig, ...] = (),
+) -> str:
+    escaped_col = escape_oracle_identifier(split_key)
+    if not joins:
+        return escaped_col
+    return f"{escape_oracle_identifier(table_alias or table.table_name)}.{escaped_col}"
 
 
 def _build_range_where_clause(
@@ -147,13 +205,16 @@ def build_chunk_query(
     columns: tuple[ColumnSpec, ...],
     chunk: ChunkSpec,
     split_key: str | None = None,
+    *,
+    query_options: ChunkQueryOptions | None = None,
 ) -> tuple[str, dict[str, object]]:
     """Build a parameterized SELECT query with double-quoted dictionary-verified identifiers."""
     if not columns:
         raise PermanentOracleError(f"no columns provided for table {table.qualified_name}")
-    col_names = {col.name for col in columns}
-    select_list = ", ".join(escape_oracle_identifier(col.name) for col in columns)
-    base_sql = _build_select_sql(select_list, table)
+    opts = query_options or ChunkQueryOptions()
+    select_list = _build_projection_list(columns)
+    from_clause = _build_from_clause(table, opts.table_alias, opts.joins)
+    base_sql = _build_select_sql(select_list, from_clause)
 
     if chunk.kind == "full":
         return base_sql, {}
@@ -161,11 +222,13 @@ def build_chunk_query(
     if not split_key:
         raise PermanentOracleError(f"split_key is required for {chunk.kind} chunk")
     normalized_key = split_key.strip().upper()
-    if normalized_key not in col_names:
-        raise PermanentOracleError(
-            f"split_key {normalized_key!r} is not in verified columns of {table.qualified_name}"
-        )
-    escaped_key = escape_oracle_identifier(normalized_key)
+    if not opts.allow_unprojected_split_key:
+        source_names = {col.source_name or col.name for col in columns}
+        if normalized_key not in source_names:
+            raise PermanentOracleError(
+                f"split_key {normalized_key!r} is not in verified columns of {table.qualified_name}"
+            )
+    escaped_key = _escape_split_key(normalized_key, table, opts.table_alias, opts.joins)
     if chunk.kind == "null":
         return f"{base_sql} WHERE {escaped_key} IS NULL", {}
 
@@ -332,6 +395,7 @@ def _convert_batch(
 class _OracleAdapterOptions(TypedDict, total=False):
     options: OracleConnectionOptions | None
     split_keys: Mapping[TableIdentifier, str] | None
+    table_configs: Mapping[TableIdentifier, TableConfig] | None
     stop_coordinator: StopCoordinator | None
     connection_factory: Callable[[], Any] | None
     logger: logging.Logger | None
@@ -349,9 +413,41 @@ class OracleThinAdapter:
         self._options = kwargs.get("options") or OracleConnectionOptions()
         split_keys = kwargs.get("split_keys")
         self._split_keys = dict(split_keys) if split_keys else {}
+        table_configs = kwargs.get("table_configs")
+        self._table_configs = dict(table_configs) if table_configs else {}
         self._stop_coordinator = kwargs.get("stop_coordinator")
         self._connection_factory = kwargs.get("connection_factory")
         self._logger = kwargs.get("logger")
+
+    def _table_query_options(self, table: TableIdentifier) -> ChunkQueryOptions:
+        cfg = self._table_configs.get(table)
+        if cfg is None:
+            return ChunkQueryOptions()
+        return ChunkQueryOptions(
+            table_alias=cfg.effective_alias,
+            joins=cfg.joins,
+            allow_unprojected_split_key=bool(cfg.columns),
+        )
+
+    def _table_split_key(self, table: TableIdentifier) -> str | None:
+        cfg = self._table_configs.get(table)
+        if cfg is not None and cfg.split_key is not None:
+            return cfg.split_key
+        return self._split_keys.get(table)
+
+    def _build_chunk_sql(
+        self,
+        table: TableIdentifier,
+        columns: tuple[ColumnSpec, ...],
+        chunk: ChunkSpec,
+    ) -> tuple[str, dict[str, object]]:
+        return build_chunk_query(
+            table,
+            columns,
+            chunk,
+            split_key=self._table_split_key(table),
+            query_options=self._table_query_options(table),
+        )
 
     def _log_sql(
         self,
@@ -424,9 +520,13 @@ class OracleThinAdapter:
         range_end: BoundaryValue | None = None,
     ) -> tuple[BoundaryValue | None, BoundaryValue | None]:
         """Query MIN and MAX of a validated split key column."""
-        escaped_key = escape_oracle_identifier(split_key)
+        opts = self._table_query_options(table)
+        escaped_key = _escape_split_key(split_key, table, opts.table_alias, opts.joins)
         where_clause, binds = _build_range_where_clause(escaped_key, range_start, range_end)
-        sql = _build_select_sql(f"MIN({escaped_key}), MAX({escaped_key})", table, where_clause)
+        from_clause = _build_from_clause(table, opts.table_alias, opts.joins)
+        sql = _build_select_sql(
+            f"MIN({escaped_key}), MAX({escaped_key})", from_clause, where_clause
+        )
         with self._managed_connection() as conn, conn.cursor() as cursor:
             cursor.outputtypehandler = _decimal_output_type_handler
             started = time.monotonic()
@@ -447,8 +547,7 @@ class OracleThinAdapter:
         fetch_size: int,
     ) -> Iterator[Sequence[Sequence[object]]]:
         """Stream converted row batches for one chunk using an independent connection."""
-        split_key = self._split_keys.get(table)
-        sql, binds = build_chunk_query(table, columns, chunk, split_key=split_key)
+        sql, binds = self._build_chunk_sql(table, columns, chunk)
         col_types = tuple((col.name, map_oracle_column_type(col)) for col in columns)
         with self._managed_connection() as conn, conn.cursor() as cursor:
             cursor.arraysize = fetch_size
@@ -484,6 +583,7 @@ class OracleThinAdapter:
         include_null_chunk: bool = False,
     ) -> int:
         """Execute exact SELECT COUNT(*) for the table or configured extraction range."""
+        opts = self._table_query_options(table)
         binds: dict[str, object] = {}
         where_clause = ""
         if range_start is not None or range_end is not None:
@@ -491,11 +591,12 @@ class OracleThinAdapter:
                 raise PermanentOracleError(
                     "split_key is required when range_start or range_end is specified"
                 )
-            escaped_key = escape_oracle_identifier(split_key)
+            escaped_key = _escape_split_key(split_key, table, opts.table_alias, opts.joins)
             where_clause, binds = _build_range_where_clause(
                 escaped_key, range_start, range_end, include_null=include_null_chunk
             )
-        sql = _build_select_sql("COUNT(*)", table, where_clause)
+        from_clause = _build_from_clause(table, opts.table_alias, opts.joins)
+        sql = _build_select_sql("COUNT(*)", from_clause, where_clause)
         with self._managed_connection() as conn, conn.cursor() as cursor:
             started = time.monotonic()
             try:

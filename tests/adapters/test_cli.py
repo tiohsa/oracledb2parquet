@@ -9,6 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
+import pyarrow.parquet as pq
 import pytest
 
 import oracle2parquet.adapters.inbound.cli as cli_mod
@@ -544,3 +545,44 @@ def test_execute_cli_passes_active_logger_to_oracle_thin_adapter(
     assert len(captured) == 1
     assert isinstance(captured[0], logging.Logger)
     assert captured[0].isEnabledFor(logging.DEBUG)
+
+
+def test_e2e_cli_extracts_joined_selected_columns_and_detects_hash_change(
+    tmp_path: Path,
+) -> None:
+    base_toml = (
+        f'[global]\noutput_dir = "{tmp_path / "output"}"\n'
+        f'state_db_path = "{tmp_path / "state.db"}"\n'
+        "disk_free_threshold_bytes = 1000\nmax_part_bytes = 100000\n\n"
+        '[[tables]]\nowner = "APP"\ntable_name = "ORDERS"\nalias = "O"\n'
+        'columns = ["O.ID", { source = "C.NAME", alias = "CUSTOMER_NAME" }]\n'
+        '[[tables.joins]]\ntype = "left"\nowner = "APP"\ntable_name = "CUSTOMERS"\nalias = "C"\n'
+        'on = [{ left = "O.CID", right = "C.ID" }]\n'
+    )
+    cfg = tmp_path / "join.toml"
+    cfg.write_text(base_toml, encoding="utf-8")
+    catalog = InMemoryPlanningSchemaCatalog(
+        {
+            ORDERS_ID: (
+                ColumnSpec("ID", "NUMBER", 18, 0),
+                ColumnSpec("CID", "NUMBER", 18, 0),
+                ColumnSpec("IGNORED_CLOB", "CLOB"),
+            ),
+            TableIdentifier("APP", "CUSTOMERS"): (
+                ColumnSpec("ID", "NUMBER", 18, 0), ColumnSpec("NAME", "VARCHAR2"),
+            ),
+        }
+    )
+    runtime = CliRuntime(
+        schema_catalog=catalog,
+        min_max_provider=InMemoryMinMaxProvider({}),
+        chunk_reader=InMemoryChunkReader({"full": [[[1, "Alice"]]]}, total_row_count=1),
+        disk_monitor=InMemoryDiskSpaceMonitor(10_000_000),
+        backoff=RecordingBackoff(),
+    )
+    assert main(["--config", str(cfg)], runtime=runtime) == EXIT_OK
+    pq_files = list((tmp_path / "output" / "APP.ORDERS").glob("*.parquet"))
+    assert len(pq_files) == 1
+    assert pq.read_schema(pq_files[0]).names == ["ID", "CUSTOMER_NAME"]
+    cfg.write_text(base_toml.replace('"O.ID", ', ""), encoding="utf-8")
+    assert main(["--config", str(cfg), "--validate"], runtime=runtime) == EXIT_ERROR

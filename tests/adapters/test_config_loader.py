@@ -186,3 +186,71 @@ def test_parses_datetime_range_end_boundary(tmp_path: Path) -> None:
     cfg = TomlConfigLoader().load_app_config(cfg_path)
     assert cfg.tables[0].range_start is None
     assert cfg.tables[0].range_end == datetime(2026, 3, 1, 0, 0, 0)
+
+
+def test_parses_columns_and_joins_from_toml(tmp_path: Path) -> None:
+    cfg_path = _write_toml(
+        tmp_path,
+        """
+[[tables]]
+owner = "app"
+table_name = "orders"
+alias = "o"
+columns = [
+  "o.order_id",
+  { source = "c.name", alias = "customer_name" },
+  "status",
+]
+
+[[tables.joins]]
+type = "LEFT"
+owner = "app"
+table_name = "customers"
+alias = "c"
+on = [
+  { left = "o.cust_id", right = "c.id" },
+  { left = "o.tenant_id", right = "c.tenant_id" },
+]
+""",
+    )
+    table = TomlConfigLoader().load_app_config(cfg_path).tables[0]
+
+    assert table.effective_alias == "O"
+    assert [c.output_name for c in table.columns] == ["ORDER_ID", "CUSTOMER_NAME", "STATUS"]
+    assert table.columns[1].source_alias == "C"
+    assert table.joins[0].join_type == "left"
+    assert len(table.joins[0].on) == 2
+
+
+@pytest.mark.parametrize(
+    ("extra_toml", "expected_match"),
+    [
+        ("alias = 123\n", "table alias must be a string"),
+        ("columns = []\n", "columns must be a non-empty list"),
+        ("columns = [123]\n", "must be a string or TOML table"),
+        ('columns = ["a.b.c"]\n', "must be in 'ALIAS.COLUMN'"),
+        ('columns = [{ source = "id", alias = 1 }]\n', "column.alias must be a string"),
+        ('columns = [{ source = "id", extra = "x" }]\n', "unknown column config keys"),
+        ('joins = "bad"\n', "joins must be a list"),
+        ("joins = [1]\n", "each joins entry must be a TOML table"),
+        ('joins = [{ type = "cross", owner = "a", table_name = "b", alias = "b", on = [] }]\n',
+         "invalid join type"),
+        ('joins = [{ type = "inner", owner = 1, table_name = "b", alias = "b", on = [] }]\n',
+         "requires string 'owner', 'table_name', and 'alias'"),
+        ('joins = [{ type = "inner", owner = "a", table_name = "b", alias = "b", on = [] }]\n',
+         "join.on must be a non-empty list"),
+        ('joins = [{ type = "inner", owner = "a", table_name = "b", alias = "b", on = [1] }]\n',
+         "each join.on entry must be a TOML table"),
+        (
+            'joins = [{ type = "inner", owner = "a", table_name = "b", alias = "b", '
+            'on = [{ left = "id", right = "b.id" }] }]\n',
+            "must be in 'ALIAS.COLUMN'",
+        ),
+    ],
+)
+def test_rejects_malformed_columns_and_joins_in_toml(
+    tmp_path: Path, extra_toml: str, expected_match: str
+) -> None:
+    cfg_path = _write_toml(tmp_path, f"{_BASE_TABLE}{extra_toml}")
+    with pytest.raises(ConfigurationError, match=expected_match):
+        TomlConfigLoader().load_app_config(cfg_path)

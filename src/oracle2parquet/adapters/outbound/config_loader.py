@@ -23,7 +23,11 @@ from oracle2parquet.domain.config import (
     DEFAULT_RETRY_BACKOFF_SECONDS,
     DEFAULT_STATE_DB_PATH,
     AppConfig,
+    ColumnSelection,
     ExtractionMode,
+    JoinCondition,
+    JoinConfig,
+    JoinType,
     LogLevel,
     OracleCredentials,
     SplitKeyType,
@@ -68,6 +72,7 @@ _ALLOWED_TABLE_KEYS: frozenset[str] = frozenset(
     {
         "owner",
         "table_name",
+        "alias",
         "enabled",
         "mode",
         "split_key",
@@ -79,8 +84,14 @@ _ALLOWED_TABLE_KEYS: frozenset[str] = frozenset(
         "verify_count",
         "fetch_size",
         "batch_rows",
+        "columns",
+        "joins",
     }
 )
+_ALLOWED_COLUMN_KEYS: frozenset[str] = frozenset({"source", "alias"})
+_ALLOWED_JOIN_KEYS: frozenset[str] = frozenset({"type", "owner", "table_name", "alias", "on"})
+_ALLOWED_JOIN_ON_KEYS: frozenset[str] = frozenset({"left", "right"})
+_QUALIFIED_PARTS_COUNT = 2
 _DURATION_RE = re.compile(r"^(\d+)([dhms])$")
 _DURATION_UNITS: dict[str, str] = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
 
@@ -174,6 +185,103 @@ def _parse_range_boundary(
     return raw_value
 
 
+def _parse_qualified_ref(
+    raw: Any, context: str, *, require_alias: bool
+) -> tuple[str | None, str]:
+    if not isinstance(raw, str):
+        raise ConfigurationError(f"{context} must be a string")
+    if "." in raw:
+        parts = raw.split(".")
+        if len(parts) != _QUALIFIED_PARTS_COUNT or not parts[0].strip() or not parts[1].strip():
+            raise ConfigurationError(f"{context} {raw!r} must be in 'ALIAS.COLUMN' format")
+        return parts[0], parts[1]
+    if require_alias:
+        raise ConfigurationError(f"{context} {raw!r} must be in 'ALIAS.COLUMN' format")
+    return None, raw
+
+
+def _parse_column_entry(raw_item: Any) -> ColumnSelection:
+    if isinstance(raw_item, str):
+        source_alias, source_col = _parse_qualified_ref(
+            raw_item, "column entry", require_alias=False
+        )
+        return ColumnSelection(
+            source_alias=source_alias, source_column=source_col, output_name=source_col
+        )
+    if isinstance(raw_item, dict):
+        _validate_allowed_keys(raw_item, _ALLOWED_COLUMN_KEYS, "column")
+        source_alias, source_col = _parse_qualified_ref(
+            raw_item.get("source"), "column.source", require_alias=False
+        )
+        out_alias = raw_item.get("alias")
+        if out_alias is not None and not isinstance(out_alias, str):
+            raise ConfigurationError("column.alias must be a string")
+        output_name = out_alias if out_alias is not None else source_col
+        return ColumnSelection(
+            source_alias=source_alias, source_column=source_col, output_name=output_name
+        )
+    raise ConfigurationError("each columns entry must be a string or TOML table")
+
+
+def _parse_columns(raw_columns: Any) -> tuple[ColumnSelection, ...]:
+    if raw_columns is None:
+        return ()
+    if not isinstance(raw_columns, list) or not raw_columns:
+        raise ConfigurationError("columns must be a non-empty list")
+    return tuple(_parse_column_entry(item) for item in raw_columns)
+
+
+def _parse_join_condition(raw_cond: Any) -> JoinCondition:
+    if not isinstance(raw_cond, dict):
+        raise ConfigurationError("each join.on entry must be a TOML table")
+    _validate_allowed_keys(raw_cond, _ALLOWED_JOIN_ON_KEYS, "join.on")
+    left_alias, left_col = _parse_qualified_ref(
+        raw_cond.get("left"), "join.on.left", require_alias=True
+    )
+    right_alias, right_col = _parse_qualified_ref(
+        raw_cond.get("right"), "join.on.right", require_alias=True
+    )
+    return JoinCondition(
+        left_alias=cast(str, left_alias),
+        left_column=left_col,
+        right_alias=cast(str, right_alias),
+        right_column=right_col,
+    )
+
+
+def _parse_join_entry(raw_join: Any) -> JoinConfig:
+    if not isinstance(raw_join, dict):
+        raise ConfigurationError("each joins entry must be a TOML table")
+    _validate_allowed_keys(raw_join, _ALLOWED_JOIN_KEYS, "join")
+    raw_type = raw_join.get("type")
+    if not isinstance(raw_type, str) or raw_type.strip().lower() not in ("inner", "left"):
+        raise ConfigurationError(f"invalid join type {raw_type!r}; expected 'inner' or 'left'")
+    join_type = cast(JoinType, raw_type.strip().lower())
+    owner = raw_join.get("owner")
+    table_name = raw_join.get("table_name")
+    alias = raw_join.get("alias")
+    if not isinstance(owner, str) or not isinstance(table_name, str) or not isinstance(alias, str):
+        raise ConfigurationError("join entry requires string 'owner', 'table_name', and 'alias'")
+    raw_on = raw_join.get("on")
+    if not isinstance(raw_on, list) or not raw_on:
+        raise ConfigurationError("join.on must be a non-empty list")
+    return JoinConfig(
+        join_type=join_type,
+        owner=owner,
+        table_name=table_name,
+        alias=alias,
+        on=tuple(_parse_join_condition(cond) for cond in raw_on),
+    )
+
+
+def _parse_joins(raw_joins: Any) -> tuple[JoinConfig, ...]:
+    if raw_joins is None:
+        return ()
+    if not isinstance(raw_joins, list):
+        raise ConfigurationError("joins must be a list of TOML tables")
+    return tuple(_parse_join_entry(item) for item in raw_joins)
+
+
 def _parse_table_entry(entry: Any) -> TableConfig:
     if not isinstance(entry, dict):
         raise ConfigurationError("each [[tables]] entry must be a TOML table")
@@ -182,6 +290,9 @@ def _parse_table_entry(entry: Any) -> TableConfig:
     table_name = entry.get("table_name")
     if not isinstance(owner, str) or not isinstance(table_name, str):
         raise ConfigurationError("table entry requires string 'owner' and 'table_name'")
+    raw_alias = entry.get("alias")
+    if raw_alias is not None and not isinstance(raw_alias, str):
+        raise ConfigurationError("table alias must be a string")
 
     raw_mode = entry.get("mode", "full")
     if raw_mode not in ("full", "chunked"):
@@ -196,6 +307,7 @@ def _parse_table_entry(entry: Any) -> TableConfig:
     return TableConfig(
         owner=owner,
         table_name=table_name,
+        alias=raw_alias,
         enabled=bool(entry.get("enabled", True)),
         mode=mode,
         split_key=entry.get("split_key"),
@@ -209,6 +321,8 @@ def _parse_table_entry(entry: Any) -> TableConfig:
         verify_count=bool(entry.get("verify_count", False)),
         fetch_size=entry.get("fetch_size"),
         batch_rows=entry.get("batch_rows"),
+        columns=_parse_columns(entry.get("columns")),
+        joins=_parse_joins(entry.get("joins")),
     )
 
 

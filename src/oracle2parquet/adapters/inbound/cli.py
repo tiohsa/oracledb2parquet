@@ -217,9 +217,11 @@ def _resolve_oracle_ports(
         creds = ctx.config_loader.load_credentials()
         ctx.secrets.append(creds.password)
         split_keys = {t.identifier: t.split_key for t in ctx.app_config.tables if t.split_key}
+        table_configs = {t.identifier: t for t in ctx.app_config.tables}
         oracle_adapter = OracleThinAdapter(
             credentials=creds,
             split_keys=split_keys,
+            table_configs=table_configs,
             stop_coordinator=ctx.stop_coordinator,
             logger=ctx.logger,
         )

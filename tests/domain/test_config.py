@@ -11,7 +11,11 @@ import pytest
 from oracle2parquet.adapters.outbound.config_loader import TomlConfigLoader
 from oracle2parquet.domain.config import (
     AppConfig,
+    ColumnSelection,
     ExtractionMode,
+    JoinCondition,
+    JoinConfig,
+    JoinType,
     LogLevel,
     OracleCredentials,
     TableConfig,
@@ -377,3 +381,77 @@ def test_accepts_one_sided_and_equal_datetime_ranges() -> None:
     assert equal.range_start == dt
     assert equal.range_end == dt
     assert start_only.range_end is None
+
+
+def test_table_config_normalizes_joins_columns_and_qualified_split_key() -> None:
+    join = JoinConfig(
+        join_type="left",
+        owner="app",
+        table_name="customers",
+        alias="c",
+        on=(JoinCondition("o", "cust_id", "c", "id"),),
+    )
+    table = TableConfig(
+        owner="app",
+        table_name="orders",
+        alias="o",
+        mode="chunked",
+        split_key="o.order_id",
+        split_key_type="int",
+        chunk_width=100,
+        joins=(join,),
+        columns=(
+            ColumnSelection("o", "order_id", "order_id"),
+            ColumnSelection("c", "name", "customer_name"),
+        ),
+    )
+
+    assert table.effective_alias == "O"
+    assert table.split_key == "ORDER_ID"
+    assert table.joins[0].identifier.qualified_name == "APP.CUSTOMERS"
+    assert table.columns[1].output_name == "CUSTOMER_NAME"
+
+
+def test_join_config_rejects_invalid_type_empty_on_and_mismatched_right_alias() -> None:
+    cond = JoinCondition("o", "cust_id", "c", "id")
+    with pytest.raises(ConfigurationError, match="unsupported join type"):
+        JoinConfig(cast(JoinType, "outer"), "app", "customers", "c", (cond,))
+    with pytest.raises(ConfigurationError, match="requires at least one ON condition"):
+        JoinConfig("inner", "app", "customers", "c", ())
+    with pytest.raises(ConfigurationError, match="right_alias must match join alias"):
+        JoinConfig("inner", "app", "customers", "x", (cond,))
+
+
+def test_table_config_rejects_duplicate_alias_and_forward_reference() -> None:
+    dup_join = JoinConfig("inner", "app", "t2", "o", (JoinCondition("o", "id", "o", "id"),))
+    with pytest.raises(ConfigurationError, match="duplicate table alias"):
+        TableConfig(owner="app", table_name="orders", alias="o", joins=(dup_join,))
+
+    fwd_join = JoinConfig("inner", "app", "t2", "b", (JoinCondition("c", "id", "b", "id"),))
+    with pytest.raises(ConfigurationError, match="undefined or forward alias"):
+        TableConfig(owner="app", table_name="orders", alias="o", joins=(fwd_join,))
+
+
+def test_table_config_rejects_bad_columns_and_qualified_split_key() -> None:
+    with pytest.raises(ConfigurationError, match="undefined alias 'X'"):
+        TableConfig(
+            owner="app",
+            table_name="orders",
+            columns=(ColumnSelection("x", "id", "id"),),
+        )
+    with pytest.raises(ConfigurationError, match="duplicate output column name 'ID'"):
+        TableConfig(
+            owner="app",
+            table_name="orders",
+            columns=(ColumnSelection(None, "a", "id"), ColumnSelection(None, "b", "id")),
+        )
+    with pytest.raises(ConfigurationError, match="invalid qualified split_key"):
+        TableConfig(
+            owner="app", table_name="orders", mode="chunked",
+            split_key="a.b.c", split_key_type="int", chunk_width=10,
+        )
+    with pytest.raises(ConfigurationError, match="must reference main table alias"):
+        TableConfig(
+            owner="app", table_name="orders", alias="o", mode="chunked",
+            split_key="c.id", split_key_type="int", chunk_width=10,
+        )

@@ -75,7 +75,7 @@ def _serialize_boundary(value: BoundaryValue | None) -> int | str | None:
 
 def compute_table_config_hash(table: TableConfig) -> str:
     """Compute a deterministic SHA-256 hash of chunking-relevant table configuration."""
-    payload = {
+    payload: dict[str, object] = {
         "owner": table.owner,
         "table_name": table.table_name,
         "mode": table.mode,
@@ -86,6 +86,36 @@ def compute_table_config_hash(table: TableConfig) -> str:
         "range_start": _serialize_boundary(table.range_start),
         "range_end": _serialize_boundary(table.range_end),
     }
+    if table.alias is not None:
+        payload["alias"] = table.alias
+    if table.columns:
+        payload["columns"] = [
+            {
+                "source_alias": col.source_alias,
+                "source_column": col.source_column,
+                "output_name": col.output_name,
+            }
+            for col in table.columns
+        ]
+    if table.joins:
+        payload["joins"] = [
+            {
+                "type": join.join_type,
+                "owner": join.owner,
+                "table_name": join.table_name,
+                "alias": join.alias,
+                "on": [
+                    {
+                        "left_alias": cond.left_alias,
+                        "left_column": cond.left_column,
+                        "right_alias": cond.right_alias,
+                        "right_column": cond.right_column,
+                    }
+                    for cond in join.on
+                ],
+            }
+            for join in table.joins
+        ]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 

@@ -13,6 +13,7 @@ import pytest
 from oracle2parquet.adapters.outbound.oracle_extractor import (
     INT64_MAX,
     INT64_MIN,
+    ChunkQueryOptions,
     OracleThinAdapter,
     _format_sql_for_log,
     build_chunk_query,
@@ -21,7 +22,13 @@ from oracle2parquet.adapters.outbound.oracle_extractor import (
     escape_oracle_identifier,
 )
 from oracle2parquet.domain.chunking import ChunkSpec
-from oracle2parquet.domain.config import OracleCredentials
+from oracle2parquet.domain.config import (
+    ColumnSelection,
+    JoinCondition,
+    JoinConfig,
+    OracleCredentials,
+    TableConfig,
+)
 from oracle2parquet.domain.errors import (
     InvalidTableNameError,
     PermanentOracleError,
@@ -482,3 +489,73 @@ def test_format_sql_for_log_handles_non_mapping_and_empty_binds() -> None:
     assert _format_sql_for_log(sql, {}) == sql
     assert _format_sql_for_log(sql, None) == sql
     assert _format_sql_for_log(sql, (1,)) == sql
+
+
+def test_build_chunk_query_supports_joins_aliases_and_unprojected_split_key() -> None:
+    table = TableIdentifier("APP", "ORDERS")
+    cols = (
+        ColumnSpec("ORDER_ID", "NUMBER", 18, 0, source_alias="O", source_name="ID"),
+        ColumnSpec("CUSTOMER_NAME", "VARCHAR2", source_alias="C", source_name="NAME"),
+    )
+    joins = (
+        JoinConfig("left", "APP", "CUSTOMERS", "C", (JoinCondition("O", "CID", "C", "ID"),)),
+    )
+    opts = ChunkQueryOptions(table_alias="O", joins=joins, allow_unprojected_split_key=True)
+    range_sql, range_binds = build_chunk_query(
+        table, cols, ChunkSpec("c000001", "range", 1, 10, False),
+        split_key="CREATED_AT", query_options=opts,
+    )
+    null_sql, _ = build_chunk_query(
+        table, cols, ChunkSpec("null", "null", None, None, False),
+        split_key="CREATED_AT", query_options=opts,
+    )
+
+    assert range_sql == (
+        'SELECT "O"."ID" AS "ORDER_ID", "C"."NAME" AS "CUSTOMER_NAME" '
+        'FROM "APP"."ORDERS" "O" '
+        'LEFT JOIN "APP"."CUSTOMERS" "C" ON "O"."CID" = "C"."ID" '
+        'WHERE "O"."CREATED_AT" >= :chunk_start AND "O"."CREATED_AT" < :chunk_end'
+    )
+    assert range_binds == {"chunk_start": 1, "chunk_end": 10}
+    assert null_sql.endswith('WHERE "O"."CREATED_AT" IS NULL')
+
+
+def test_oracle_adapter_applies_joins_to_min_max_read_chunk_and_count_rows() -> None:
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    join = JoinConfig(
+        "inner", "APP", "CUSTOMERS", "C", (JoinCondition("O", "CID", "C", "ID"),)
+    )
+    cfg = TableConfig(
+        owner="APP",
+        table_name="ORDERS",
+        alias="O",
+        mode="chunked",
+        split_key="ID",
+        split_key_type="int",
+        chunk_width=10,
+        joins=(join,),
+        columns=(ColumnSelection("C", "NAME", "CUST_NAME"),),
+    )
+    c_mm = _FakeCursor([[(1, 10)]])
+    c_rc = _FakeCursor([[("Alice",)], []])
+    c_cnt = _FakeCursor([[(5,)]])
+    conns = [_FakeConnection(c_mm), _FakeConnection(c_rc), _FakeConnection(c_cnt)]
+    adapter = OracleThinAdapter(
+        creds, table_configs={cfg.identifier: cfg}, connection_factory=lambda: conns.pop(0)
+    )
+
+    mm = adapter.get_min_max(cfg.identifier, "ID", range_start=1)
+    rows = list(
+        adapter.read_chunk(
+            cfg.identifier,
+            (ColumnSpec("CUST_NAME", "VARCHAR2", source_alias="C", source_name="NAME"),),
+            ChunkSpec("c000001", "range", 1, 10, True),
+            10,
+        )
+    )
+    cnt = adapter.count_rows(cfg.identifier, split_key="ID", range_start=1)
+
+    assert (mm, rows, cnt) == ((1, 10), [[["Alice"]]], 5)
+    assert 'INNER JOIN "APP"."CUSTOMERS" "C"' in c_mm.executed[0][0]
+    assert 'SELECT "C"."NAME" AS "CUST_NAME" FROM "APP"."ORDERS" "O"' in c_rc.executed[0][0]
+    assert 'SELECT COUNT(*) FROM "APP"."ORDERS" "O" INNER JOIN' in c_cnt.executed[0][0]

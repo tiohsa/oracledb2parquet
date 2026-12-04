@@ -15,16 +15,17 @@ MAX_SUPPORTED_TIMESTAMP_SCALE = 6
 _QUALIFIED_PARTS_COUNT = 2
 _TIMESTAMP_RE = re.compile(r"^TIMESTAMP(?:\((\d+)\))?$")
 _STRING_ORACLE_TYPES: frozenset[str] = frozenset({"VARCHAR2", "CHAR", "NVARCHAR2", "NCHAR"})
-_FORBIDDEN_IDENTIFIER_CHARS = frozenset({".", '"', "\x00", "\n", "\r"})
+_FORBIDDEN_IDENTIFIER_CHARS = frozenset({".", '"', "\x00", "\n", "\r", ";"})
 
 ArrowTypeKind = Literal["int64", "decimal128", "timestamp_us", "string"]
 
 
-def _validate_identifier_part(raw: str, label: str) -> str:
+def validate_sql_identifier(raw: str, label: str) -> str:
+    """Validate and uppercase-normalize an Oracle SQL identifier part."""
     normalized = raw.strip().upper()
     if not normalized:
         raise InvalidTableNameError(f"{label} must not be empty")
-    if any(ch in _FORBIDDEN_IDENTIFIER_CHARS for ch in normalized):
+    if any(ch in _FORBIDDEN_IDENTIFIER_CHARS for ch in normalized) or "--" in normalized:
         raise InvalidTableNameError(f"{label} {raw!r} contains forbidden characters")
     return normalized
 
@@ -37,9 +38,9 @@ class TableIdentifier:
     table_name: str
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "owner", _validate_identifier_part(self.owner, "owner"))
+        object.__setattr__(self, "owner", validate_sql_identifier(self.owner, "owner"))
         object.__setattr__(
-            self, "table_name", _validate_identifier_part(self.table_name, "table name")
+            self, "table_name", validate_sql_identifier(self.table_name, "table name")
         )
 
     @classmethod
@@ -72,14 +73,26 @@ class ColumnSpec:
     precision: int | None = None
     scale: int | None = None
     nullable: bool = True
+    source_alias: str | None = None
+    source_name: str | None = None
 
     def __post_init__(self) -> None:
-        normalized_name = _validate_identifier_part(self.name, "column name")
+        normalized_name = validate_sql_identifier(self.name, "column name")
         normalized_type = self.data_type.strip().upper()
         if not normalized_type:
             raise UnsupportedOracleTypeError(f"empty Oracle data type on column {self.name!r}")
         object.__setattr__(self, "name", normalized_name)
         object.__setattr__(self, "data_type", normalized_type)
+        if self.source_alias is not None:
+            object.__setattr__(
+                self, "source_alias", validate_sql_identifier(self.source_alias, "table alias")
+            )
+        if self.source_name is not None:
+            object.__setattr__(
+                self,
+                "source_name",
+                validate_sql_identifier(self.source_name, "source column name"),
+            )
 
 
 @dataclass(frozen=True, slots=True)

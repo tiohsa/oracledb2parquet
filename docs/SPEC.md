@@ -136,16 +136,19 @@
     - `log_file`: `None`（未設定時はファイル出力なし）
   - **`[[tables]]`**:
     - `owner`（必須）、`table_name`（必須）
+    - `alias`（任意。SQL 結合／列参照用の主テーブルエイリアス。省略時は大文字正規化した `table_name`）
     - `enabled`: `true`
     - `mode`: `"full"` | `"chunked"`
-    - `split_key`（`chunked` 時必須）、`split_key_type`: `"int"` | `"datetime"`（`chunked` 時必須）
+    - `split_key`（`chunked` 時必須。主テーブル列、または主テーブルエイリアス修飾 `"ALIAS.COL"`）、`split_key_type`: `"int"` | `"datetime"`（`chunked` 時必須）
     - `chunk_width`（`chunked` 時必須。整数、または `datetime` 用の期間文字列 `\d+[dhms]`／整数秒数）
     - `range_start`, `range_end`（`chunked` 専用・任意。naive `datetime`/`date` または `int`）
     - `include_null_chunk`: `false`
     - `verify_count`: `false`
     - `fetch_size`（任意。`[global]` 上書き）
     - `batch_rows`（任意。`[global]` 上書き。※予約・未配線）
-- **通常実行 / Resume**: 設定上の有効テーブル（`enabled = true`、または `--table` 指定テーブル）を抽出し、完了済みチャンク（`completed`）は自動スキップ、`pending` / `failed` チャンクを実行する。
+    - `columns`（任意。抽出対象列リスト。要素は `"COL"` / `"ALIAS.COL"` 文字列または `{ source = "...", alias = "..." }` テーブル。省略時は主テーブルの全列）
+    - `joins`（任意。構造化結合定義リスト。各要素は `type = "inner" | "left"`, `owner`, `table_name`, `alias`, `on = [{ left = "ALIAS.COL", right = "ALIAS.COL" }]`）
+- **通常実行 / Resume**: 設定上の有効テーブル（`enabled = true`、または `--table` 指定テーブル）を抽出し、完了済みチャンク（`completed`）は自動スキップ、`pending` / `failed` チャンクを実行する。`columns`・`joins`・`alias` は `config_hash` に含まれ、変更時は Resume 整合性エラー（終了コード `1`）となる。
 
 ### 6.2 抽出モードとチャンク分割
 
@@ -153,7 +156,7 @@
   - **非分割モード（`full`）**: 小規模〜中規模テーブル（マスタ等）向け。分割条件なしで抽出する（サイズ／行数超過時はファイルローテーションを適用）。`range_start` / `range_end` はサポートしない（指定時は設定検証エラー・終了コード `1`）。
   - **チャンク分割モード（`chunked`）**: 大規模テーブル向け。テーブルごとに設定指定した分割キー列名（例: 登録日時列、整数連番列）と型（`datetime` / `int`）・チャンク幅に基づき分割する。
 - **チャンク計画と永続化**:
-  - 全体の抽出範囲（`start`, `end`）は初回計画時に Oracle の `MIN(col)` / `MAX(col)` から算出し、生成したチャンク一覧と初期 `MIN`/`MAX` 値を SQLite に永続化する。Resume 時は再計算せず永続化済み計画をそのまま再利用する（`range_start` / `range_end` 未指定時は全範囲 `[MIN, MAX]` を対象とする）。
+  - 全体の抽出範囲（`start`, `end`）は初回計画時に Oracle の `MIN(col)` / `MAX(col)` から算出し、生成したチャンク一覧と初期 `MIN`/`MAX` 値を SQLite に永続化する。Resume 時は再計算せず永続化済み計画をそのまま再利用する（`range_start` / `range_end` 未指定時は全範囲 `[MIN, MAX]` を対象とする）。`joins` が指定されている場合、初回・完了時 `MIN`/`MAX` および `--verify-count` の `COUNT(*)` も同一 `FROM ... JOIN ...` 条件で評価する。
   - **任意の抽出範囲指定（`chunked` モード専用）**: TOML `[[tables]]` にて任意の `range_start` / `range_end` を指定できる。
     - 閉区間セマンティクス（`range_start <= col <= range_end`）とし、片側のみの指定（`range_start` のみ、または `range_end` のみ）および `range_start == range_end` を許可する（`range_start > range_end` は検証エラー・終了コード `1`）。指定時は当該範囲フィルタを適用した状態で初回 `MIN(col)` / `MAX(col)` 取得およびチャンク計画を行う。
     - 分割キー型が `datetime` の場合、`range_start` / `range_end` には日付（date）または日時（datetime）を指定できる。日付のみのリテラルは `00:00:00` として正規化されるため、日末まで含める場合は `2026-01-01T23:59:59` のように時刻を明示する。タイムゾーン付き日時（tz-aware）は拒否し、設定検証エラー（終了コード `1`）とする。
@@ -166,7 +169,7 @@
 
 ### 6.3 データ型マッピング（決定論的許可リストルール）
 
-- **事前スキーマ検証**: 抽出開始前に `ALL_TAB_COLUMNS` を必ず `OWNER = :owner AND TABLE_NAME = :table_name` で検索し、許可リスト外の未対応型（`LOB` 型、精度・スケールともに未指定の `NUMBER`、精度またはスケールが `None` の非 `(*, 0)` `NUMBER`、`s < 0` または `s > p` の `NUMBER(p, s)`、`TIMESTAMP(7..9)`、タイムゾーン付き日時型、`BINARY_FLOAT` / `BINARY_DOUBLE` / `FLOAT` / `RAW` / `LONG` / `INTERVAL`、オブジェクト型・空間型等）が対象カラムに含まれる場合は明示的エラー（`UnsupportedOracleTypeError`、終了コード `1`）で停止すること。
+- **事前スキーマ検証**: 抽出開始前に主テーブルおよび `joins` 先テーブルについて `ALL_TAB_COLUMNS` を必ず `OWNER = :owner AND TABLE_NAME = :table_name` で検索し、抽出対象列（`columns` 指定時は指定列のみ、未指定時は主テーブル全列）および `joins` の結合キー・`split_key` について許可リスト外・未存在の列を検証する。許可リスト外の未対応型（`LOB` 型、精度・スケールともに未指定の `NUMBER`、精度またはスケールが `None` の非 `(*, 0)` `NUMBER`、`s < 0` または `s > p` の `NUMBER(p, s)`、`TIMESTAMP(7..9)`、タイムゾーン付き日時型、`BINARY_FLOAT` / `BINARY_DOUBLE` / `FLOAT` / `RAW` / `LONG` / `INTERVAL`、オブジェクト型・空間型等）が対象カラムに含まれる場合は明示的エラー（`UnsupportedOracleTypeError`、終了コード `1`）で停止すること（`columns` で除外された非抽出列に未対応型が含まれる場合はエラーとしない）。
 - **厳密数値取得ルール**: `NUMBER` 型は IEEE 754 `float` を経由せず、10 進数精度を保持したまま取得すること。`int64` マッピング対象（`NUMBER(p, 0)`, `1 <= p <= 18`）は Arrow 構築前に明示的に整数型へ変換する。
 - **許可リスト・マッピング定義**:
 

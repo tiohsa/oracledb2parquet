@@ -13,7 +13,7 @@ from oracle2parquet.domain.chunking import (
     compute_table_config_hash,
     verify_chunk_continuity,
 )
-from oracle2parquet.domain.config import TableConfig
+from oracle2parquet.domain.config import ColumnSelection, JoinCondition, JoinConfig, TableConfig
 from oracle2parquet.domain.errors import ConfigurationError, DomainError, MaxChunksExceededError
 from oracle2parquet.domain.schema import TableIdentifier
 
@@ -492,3 +492,29 @@ def test_verify_chunk_continuity_rejects_range_bound_errors(
 ) -> None:
     with pytest.raises(DomainError, match=match_pattern):
         verify_chunk_continuity(plan)
+
+
+def test_config_hash_preserves_legacy_when_omitted_and_tracks_columns_and_joins() -> None:
+    legacy = TableConfig(owner="app", table_name="orders")
+    with_alias = TableConfig(owner="app", table_name="orders", alias="o")
+    with_cols_a = TableConfig(
+        owner="app",
+        table_name="orders",
+        columns=(ColumnSelection(None, "id", "id"), ColumnSelection(None, "name", "name")),
+    )
+    with_cols_b = TableConfig(
+        owner="app",
+        table_name="orders",
+        columns=(ColumnSelection(None, "name", "name"), ColumnSelection(None, "id", "id")),
+    )
+    with_join = TableConfig(
+        owner="app",
+        table_name="orders",
+        alias="o",
+        joins=(JoinConfig("inner", "app", "cust", "c", (JoinCondition("o", "cid", "c", "id"),)),),
+    )
+
+    assert compute_table_config_hash(legacy) != compute_table_config_hash(with_alias)
+    assert compute_table_config_hash(with_cols_a) != compute_table_config_hash(with_cols_b)
+    assert compute_table_config_hash(with_alias) != compute_table_config_hash(with_join)
+    assert compute_table_config_hash(legacy) != compute_table_config_hash(with_cols_a)
