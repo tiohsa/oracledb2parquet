@@ -35,6 +35,7 @@ from oracle2parquet.domain.errors import (
     PermanentOracleError,
     TransientOracleError,
 )
+from oracle2parquet.domain.recommendation import TableStats
 from oracle2parquet.domain.schema import ArrowColumnType, ColumnSpec, TableIdentifier
 from oracle2parquet.infrastructure.signals import StopCoordinator
 
@@ -652,3 +653,30 @@ def test_oracle_adapter_applies_joins_to_min_max_read_chunk_and_count_rows() -> 
     assert len(c_mm.executed) == 2
     assert 'SELECT "C"."NAME" AS "CUST_NAME" FROM "APP"."ORDERS" "O"' in c_rc.executed[0][0]
     assert 'SELECT COUNT(*) FROM "APP"."ORDERS" "O" INNER JOIN' in c_cnt.executed[0][0]
+
+
+def test_oracle_adapter_reads_data_length_and_table_stats_with_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    c_cols = _FakeCursor([[("BODY", "VARCHAR2", None, None, "Y", 4000)]])
+    c_stats = _FakeCursor([[(Decimal("12000"), Decimal("256"))]])
+    conns: list[Any] = [_FakeConnection(c_cols), _FakeConnection(c_stats)]
+
+    def _connect() -> Any:
+        if conns:
+            return conns.pop(0)
+        raise RuntimeError("ORA-00942: table or view does not exist")
+
+    adapter = OracleThinAdapter(
+        creds, connection_factory=_connect, logger=logging.getLogger("test.stats")
+    )
+    cols = adapter.list_columns(TableIdentifier("APP", "ORDERS"))
+    stats = adapter.get_table_stats(TableIdentifier("APP", "ORDERS"))
+    with caplog.at_level(logging.WARNING):
+        fallback = adapter.get_table_stats(TableIdentifier("APP", "NO_PRIV"))
+
+    assert cols[0].data_length == 4000
+    assert stats == TableStats(num_rows=12000, avg_row_len=256)
+    assert fallback is None
+    assert "using fallback" in caplog.text

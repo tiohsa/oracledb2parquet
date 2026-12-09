@@ -76,6 +76,7 @@ class ColumnSpec:
     nullable: bool = True
     source_alias: str | None = None
     source_name: str | None = None
+    data_length: int | None = None
 
     def __post_init__(self) -> None:
         normalized_name = validate_sql_identifier(self.name, "column name")

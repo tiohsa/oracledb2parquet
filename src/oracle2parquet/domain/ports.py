@@ -9,6 +9,11 @@ from typing import Protocol
 
 from oracle2parquet.domain.chunking import BoundaryValue, ChunkPlan, ChunkSpec, ChunkStatus
 from oracle2parquet.domain.config import AppConfig, OracleCredentials
+from oracle2parquet.domain.recommendation import (
+    HostResources,
+    RecommendationReport,
+    TableStats,
+)
 from oracle2parquet.domain.schema import ArrowColumnType, ColumnSpec, TableIdentifier
 
 
@@ -186,3 +191,26 @@ class BackoffPort(Protocol):
 
     def sleep(self, seconds: float) -> None:
         """Sleep for the requested number of seconds."""
+
+
+class HostResourceProviderPort(Protocol):
+    """Outbound port for inspecting host CPU, memory, and filesystem capacity."""
+
+    def get_host_resources(self, output_dir: Path) -> HostResources:
+        """Return HostResources for the local machine and output_dir filesystem."""
+
+
+class TableStatsProviderPort(Protocol):
+    """Outbound port for reading optional Oracle ALL_TABLES statistics."""
+
+    def get_table_stats(self, table: TableIdentifier) -> TableStats | None:
+        """Return TableStats if available, or None when unavailable/uncollected."""
+
+
+class ConfigWriterPort(Protocol):
+    """Outbound port for persisting recommended values into the TOML config file."""
+
+    def apply_recommendations(
+        self, config_path: Path, report: RecommendationReport
+    ) -> Path:
+        """Back up config_path and write recommended settings atomically; return backup path."""

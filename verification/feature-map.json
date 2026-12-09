@@ -40,11 +40,11 @@
     },
     {
       "id": "cli-validate",
-      "summary": "Pre-flight validation of TOML config, Oracle schema allowlist, chunk plan max_chunks, and disk space",
+      "summary": "Pre-flight validation of TOML config, Oracle schema allowlist, chunk plan max_chunks, disk space, and config recommendations",
       "entryPoint": "oracle2parquet.adapters.inbound.cli.main",
       "selectors": {
         "root": "CLI: oracle2parquet",
-        "primaryAction": "oracle2parquet --config <path> --validate"
+        "primaryAction": "oracle2parquet --config <path> --validate [--apply-recommendations]"
       },
       "flows": [
         {
@@ -52,14 +52,16 @@
           "steps": [
             "Load TOML config and env credentials without writing Parquet files",
             "Validate Oracle column allowlist and chunk plan continuity",
-            "Verify free disk space meets threshold + parallelism * max_part_bytes"
+            "Verify free disk space meets threshold + parallelism * max_part_bytes",
+            "Compute and log host/metadata-aware config recommendations, optionally applying them atomically with .bak/.bakN backup"
           ]
         }
       ],
       "invariants": [
         "Exits with code 0 on valid configuration and schema",
-        "Exits with code 1 on CLI syntax error, unsupported Oracle type, or max_chunks exceeded",
-        "Exits with code 3 when disk free space is below required threshold"
+        "Exits with code 1 on CLI syntax error, standalone --apply-recommendations, unsupported Oracle type, or max_chunks exceeded",
+        "Exits with code 3 when disk free space is below required threshold",
+        "Never modifies config file when validation fails or when --apply-recommendations is omitted"
       ],
       "performanceBudget": {
         "maxActionLatencyMs": 5000

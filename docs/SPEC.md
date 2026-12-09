@@ -53,7 +53,7 @@
 - **中核ライブラリ**:
   - DB 接続・抽出: `python-oracledb`（Thin モード使用。Oracle Instant Client 不要）
   - Parquet 生成: `pyarrow`（Arrow バッチ処理および ZSTD 圧縮出力）
-  - 設定・状態管理: Python 標準ライブラリ（`tomllib`、`sqlite3`）
+  - 設定・状態管理: Python 標準ライブラリ（`tomllib`、`sqlite3`）および `tomlkit`（`--validate --apply-recommendations` 時のコメント保持 TOML 更新）
 - **実装境界**: DB 通信・Arrow 変換・Parquet 書き出しは上記 OSS に委譲し、自前実装は「設定検証・チャンク計画・SQLite 状態管理・並列制御・リトライ/リカバリ・マニフェスト出力」を担うオーケストレーション層のみに限定する。また、Clean Architecture に従い、アプリケーション層はポート／アダプタ境界を介して外部ドライバ・ライブラリを利用する。
 
 ### 3.2 移行元 DB（Oracle Database 19c）の前提
@@ -111,7 +111,8 @@
 - **CLI オプション**:
   - `--config PATH`: TOML 設定ファイルパス（省略時デフォルト: `/etc/oracle2parquet/config.toml`）
   - `--table OWNER.TABLE`: 抽出対象テーブルの指定（複数回指定およびカンマ区切り指定可）
-  - `--validate`: 実データを抽出せず、設定構文・DB 接続・対象スキーマ型チェック・識別子検証・チャンク計画（`max_chunks` 上限チェックおよび既存 `config_hash` 照合を含む）・ディスク空き容量を確認する
+  - `--validate`: 実データを抽出せず、設定構文・DB 接続・対象スキーマ型チェック・識別子検証・チャンク計画（`max_chunks` 上限チェックおよび既存 `config_hash` 照合を含む）・ディスク空き容量を確認し、ホストリソース（CPU・メモリ・出力先ディスク容量）および Oracle メタデータ／`ALL_TABLES` 統計（未収集・権限不足時は `ALL_TAB_COLUMNS` ベースへフォールバック）に基づく `[global]`（`parallelism`・`disk_free_threshold_bytes`・`max_part_bytes`・`max_part_rows`）および対象 `[[tables]]`（`fetch_size`、`chunked` 時の `chunk_width`、`split_key` が `NULLABLE` な場合の参考案内）の推奨値を出力する
+  - `--apply-recommendations`: `--validate` と併用時のみ有効（単独指定時は終了コード `1`）。検証通過後に元設定ファイルを `<config>.bak`（既存時は `<config>.bak1`, `<config>.bak2`, ...）へ退避したうえで、`tomlkit` を用いてコメントを保持しつつ推奨値を設定ファイルへアトミック反映する。なお、SQLite 状態 DB に既存の実行履歴（`table_runs`）があるテーブルの `chunk_width` は `config_hash` 保護のため上書きをスキップし、`--reset-table` 案内を警告出力する（`mode`・`split_key`・`split_key_type`・`include_null_chunk` および予約パラメータ `batch_rows`・`max_batch_bytes` は変更しない）
   - `--reset-table OWNER.TABLE`: 指定テーブルの SQLite 状態（`chunk_files` / `chunks` / `table_runs`）、`<出力ルート>/<OWNER>.<TABLE_NAME>/`（`.staging/` 含む）、`<出力ルート>/_manifests/tables/<OWNER>_<TABLE_NAME>.json`、および `<出力ルート>/_manifests/tables/<OWNER>_<TABLE_NAME>.ready.jsonl` のみを削除・初期化し、他テーブルへ影響せず再抽出可能にする
   - `--verify-count`: 全件 `COUNT(*)` 突合を有効化する（テーブル設定 `verify_count = true` でも指定可、デフォルト `false`）
   - `--log-level {DEBUG,INFO,WARN,ERROR}`: ログレベルを上書き指定する

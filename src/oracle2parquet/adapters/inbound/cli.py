@@ -12,10 +12,12 @@ from pathlib import Path
 from typing import NoReturn
 
 from oracle2parquet.adapters.outbound.config_loader import TomlConfigLoader
+from oracle2parquet.adapters.outbound.config_writer import TomlKitConfigWriter
 from oracle2parquet.adapters.outbound.disk_space_monitor import (
     PosixDiskSpaceMonitor,
     compute_required_free_bytes,
 )
+from oracle2parquet.adapters.outbound.host_resource_provider import PosixHostResourceProvider
 from oracle2parquet.adapters.outbound.in_memory_extraction import FsChunkCleaner
 from oracle2parquet.adapters.outbound.oracle_extractor import OracleThinAdapter
 from oracle2parquet.adapters.outbound.parquet_writer import PyArrowParquetWriter
@@ -31,6 +33,11 @@ from oracle2parquet.application.manifest import (
     append_ready_chunk_files,
 )
 from oracle2parquet.application.planning import PlanTableInput, PlanTableOutput, PlanTableUseCase
+from oracle2parquet.application.recommendation import (
+    PlannedTableContext,
+    RecommendConfigInput,
+    RecommendConfigUseCase,
+)
 from oracle2parquet.domain.config import AppConfig, TableConfig
 from oracle2parquet.domain.errors import (
     ConfigHashMismatchError,
@@ -42,10 +49,21 @@ from oracle2parquet.domain.ports import (
     BackoffPort,
     ChunkReaderPort,
     ConfigLoaderPort,
+    ConfigWriterPort,
     DiskSpaceMonitorPort,
+    HostResourceProviderPort,
     MinMaxProviderPort,
     ParquetWriterPort,
     SchemaCatalogPort,
+    TableStatsProviderPort,
+)
+from oracle2parquet.domain.recommendation import (
+    RecommendationReport,
+    TableRecommendation,
+    TableStats,
+    format_byte_size,
+    format_count_size,
+    format_duration,
 )
 from oracle2parquet.domain.schema import TableIdentifier
 from oracle2parquet.infrastructure.backoff import SleepBackoff
@@ -81,6 +99,9 @@ class CliRuntime:
     parquet_writer: ParquetWriterPort | None = None
     backoff: BackoffPort | None = None
     stop_coordinator: StopCoordinator | None = None
+    host_resource_provider: HostResourceProviderPort | None = None
+    table_stats_provider: TableStatsProviderPort | None = None
+    config_writer: ConfigWriterPort | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +113,29 @@ class _ResolvedPorts:
     parquet_writer: ParquetWriterPort
     backoff: BackoffPort
     stop_coordinator: StopCoordinator
+    host_resource_provider: HostResourceProviderPort
+    table_stats_provider: TableStatsProviderPort
+    config_writer: ConfigWriterPort
+
+
+class _EmptyTableStatsProvider:
+    def get_table_stats(self, table: TableIdentifier) -> TableStats | None:
+        _ = table
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _OraclePorts:
+    schema_catalog: SchemaCatalogPort
+    min_max_provider: MinMaxProviderPort
+    chunk_reader: ChunkReaderPort
+    table_stats_provider: TableStatsProviderPort
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidateOptions:
+    config_path: Path
+    apply_recommendations: bool
 
 
 def _register_cli_arguments(parser: argparse.ArgumentParser) -> None:
@@ -111,6 +155,11 @@ def _register_cli_arguments(parser: argparse.ArgumentParser) -> None:
         "--validate",
         action="store_true",
         help="Validate configuration, schema allowlist, chunk plan, and disk space only",
+    )
+    parser.add_argument(
+        "--apply-recommendations",
+        action="store_true",
+        help="Write recommended settings from --validate back to --config with backup",
     )
     parser.add_argument(
         "--reset-table",
@@ -208,9 +257,7 @@ class _OraclePortContext:
     logger: logging.Logger | None = None
 
 
-def _resolve_oracle_ports(
-    ctx: _OraclePortContext,
-) -> tuple[SchemaCatalogPort, MinMaxProviderPort, ChunkReaderPort]:
+def _resolve_oracle_ports(ctx: _OraclePortContext) -> _OraclePorts:
     needs_oracle = (
         ctx.runtime.schema_catalog is None
         or ctx.runtime.min_max_provider is None
@@ -235,7 +282,20 @@ def _resolve_oracle_ports(
     chunk_reader = ctx.runtime.chunk_reader or oracle_adapter
     if schema_catalog is None or min_max_provider is None or chunk_reader is None:
         raise ConfigurationError("failed to initialize Oracle outbound ports")
-    return schema_catalog, min_max_provider, chunk_reader
+    default_stats: TableStatsProviderPort = (
+        oracle_adapter
+        if oracle_adapter is not None and hasattr(oracle_adapter, "get_table_stats")
+        else _EmptyTableStatsProvider()
+    )
+    stats_provider: TableStatsProviderPort = (
+        ctx.runtime.table_stats_provider or default_stats
+    )
+    return _OraclePorts(
+        schema_catalog=schema_catalog,
+        min_max_provider=min_max_provider,
+        chunk_reader=chunk_reader,
+        table_stats_provider=stats_provider,
+    )
 
 
 def _resolve_ports(
@@ -252,7 +312,7 @@ def _resolve_ports(
         required_free_bytes=_required_free_bytes(app_config),
     )
     backoff = runtime.backoff or SleepBackoff(stop_coordinator.stop_event)
-    schema_catalog, min_max_provider, chunk_reader = _resolve_oracle_ports(
+    oracle_ports = _resolve_oracle_ports(
         _OraclePortContext(
             app_config=app_config,
             runtime=runtime,
@@ -263,24 +323,74 @@ def _resolve_ports(
         )
     )
     return _ResolvedPorts(
-        schema_catalog=schema_catalog,
-        min_max_provider=min_max_provider,
-        chunk_reader=chunk_reader,
+        schema_catalog=oracle_ports.schema_catalog,
+        min_max_provider=oracle_ports.min_max_provider,
+        chunk_reader=oracle_ports.chunk_reader,
         disk_monitor=disk_monitor,
         parquet_writer=parquet_writer,
         backoff=backoff,
         stop_coordinator=stop_coordinator,
+        host_resource_provider=runtime.host_resource_provider or PosixHostResourceProvider(),
+        table_stats_provider=oracle_ports.table_stats_provider,
+        config_writer=runtime.config_writer or TomlKitConfigWriter(),
     )
+
+
+def _format_table_chunk_width(rec: TableRecommendation) -> str:
+    if rec.chunk_width is None:
+        return "n/a"
+    if isinstance(rec.chunk_width, int):
+        return str(format_count_size(rec.chunk_width))
+    return format_duration(rec.chunk_width)
+
+
+def _log_recommendations(report: RecommendationReport, logger: logging.Logger) -> None:
+    g = report.global_rec
+    logger.info(
+        "recommended [global]: parallelism=%d (max_recommended=%d) "
+        "disk_free_threshold_bytes=%s max_part_bytes=%s max_part_rows=%s",
+        g.parallelism,
+        g.max_recommended_parallelism,
+        format_byte_size(g.disk_free_threshold_bytes),
+        format_byte_size(g.max_part_bytes),
+        format_count_size(g.max_part_rows),
+    )
+    if g.disk_space_warning is not None:
+        logger.warning("%s", g.disk_space_warning)
+    for rec in report.table_recs:
+        logger.info(
+            "recommended table %s: fetch_size=%s chunk_width=%s "
+            "est_row_bytes=%d source=%s",
+            rec.table.qualified_name,
+            format_count_size(rec.fetch_size),
+            _format_table_chunk_width(rec),
+            rec.estimated_row_bytes,
+            rec.stats_source,
+        )
+        if rec.split_key_nullable:
+            logger.info(
+                "hint table %s: split_key is NULLABLE; consider include_null_chunk = true",
+                rec.table.qualified_name,
+            )
+        if rec.skip_chunk_width_reason is not None:
+            logger.warning(
+                "skip chunk_width update for %s: %s",
+                rec.table.qualified_name,
+                rec.skip_chunk_width_reason,
+            )
 
 
 def _run_validate(
     app_config: AppConfig,
     tables: tuple[TableConfig, ...],
     ports: _ResolvedPorts,
+    options: _ValidateOptions,
     logger: logging.Logger,
 ) -> int:
     ports.disk_monitor.ensure_free_space(app_config.output_dir, _required_free_bytes(app_config))
     planner = PlanTableUseCase(ports.schema_catalog, ports.min_max_provider)
+    planned_contexts: list[PlannedTableContext] = []
+    existing_run_tables: set[TableIdentifier] = set()
 
     with SqliteStateRepository(app_config.state_db_path) as repo:
         for table_cfg in tables:
@@ -288,11 +398,14 @@ def _run_validate(
                 PlanTableInput(table=table_cfg, max_chunks=app_config.max_chunks)
             )
             existing = repo.get_table_run(table_cfg.identifier)
-            if existing is not None and existing.config_hash != planned.chunk_plan.config_hash:
-                raise ConfigHashMismatchError(
-                    f"config hash mismatch for {table_cfg.full_name}: "
-                    f"persisted={existing.config_hash}, current={planned.chunk_plan.config_hash}"
-                )
+            if existing is not None:
+                if existing.config_hash != planned.chunk_plan.config_hash:
+                    raise ConfigHashMismatchError(
+                        f"config hash mismatch for {table_cfg.full_name}: "
+                        f"persisted={existing.config_hash}, "
+                        f"current={planned.chunk_plan.config_hash}"
+                    )
+                existing_run_tables.add(table_cfg.identifier)
             if planned.chunk_plan.null_chunk is not None:
                 logger.info(
                     "table %s includes IS NULL chunk (will run in separate serial phase)",
@@ -303,6 +416,34 @@ def _run_validate(
                 table_cfg.full_name,
                 len(planned.chunk_plan.chunks),
             )
+            planned_contexts.append(
+                PlannedTableContext(
+                    table=table_cfg,
+                    columns=planned.columns,
+                    initial_min=planned.chunk_plan.initial_min,
+                    initial_max=planned.chunk_plan.initial_max,
+                )
+            )
+
+    recommender = RecommendConfigUseCase(
+        ports.host_resource_provider,
+        ports.table_stats_provider,
+    )
+    report = recommender.execute(
+        RecommendConfigInput(
+            app_config=app_config,
+            planned_tables=tuple(planned_contexts),
+            existing_run_tables=frozenset(existing_run_tables),
+        )
+    )
+    _log_recommendations(report, logger)
+    if options.apply_recommendations:
+        backup_path = ports.config_writer.apply_recommendations(options.config_path, report)
+        logger.info(
+            "applied recommendations to %s (backup: %s)",
+            options.config_path,
+            backup_path,
+        )
     return EXIT_OK
 
 
@@ -474,6 +615,9 @@ def _execute_cli(
         active_logger[0].info("reset table %s completed", target.qualified_name)
         return EXIT_OK
 
+    if args.apply_recommendations and not args.validate:
+        raise ConfigurationError("--apply-recommendations requires --validate")
+
     tables = select_target_tables(app_config, args.table)
     ports = _resolve_ports(app_config, runtime, config_loader, secrets, logger=active_logger[0])
     if secrets:
@@ -485,7 +629,11 @@ def _execute_cli(
             backup_count=app_config.log_backup_count,
         )
     if args.validate:
-        return _run_validate(app_config, tables, ports, active_logger[0])
+        validate_opts = _ValidateOptions(
+            config_path=args.config,
+            apply_recommendations=args.apply_recommendations,
+        )
+        return _run_validate(app_config, tables, ports, validate_opts, active_logger[0])
     return _run_extract(app_config, tables, ports, args.verify_count, active_logger[0])
 
 

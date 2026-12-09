@@ -10,19 +10,67 @@ SECURE_UMASK = 0o027
 PRIVATE_FILE_MODE = 0o600
 
 
-def get_free_bytes(path: Path) -> int:
-    """Return available unprivileged bytes on the filesystem containing *path*.
-
-    If *path* does not yet exist, walks up to the nearest existing ancestor.
-    """
+def _nearest_existing_ancestor(path: Path) -> Path:
     target = path.resolve()
     while not target.exists():
         parent = target.parent
         if parent == target:
             break
         target = parent
-    stat = os.statvfs(target)
+    return target
+
+
+def get_free_bytes(path: Path) -> int:
+    """Return available unprivileged bytes on the filesystem containing *path*.
+
+    If *path* does not yet exist, walks up to the nearest existing ancestor.
+    """
+    stat = os.statvfs(_nearest_existing_ancestor(path))
     return int(stat.f_bavail * stat.f_frsize)
+
+
+def get_filesystem_space(path: Path) -> tuple[int, int]:
+    """Return (total_bytes, available_bytes) on the filesystem containing *path*."""
+    stat = os.statvfs(_nearest_existing_ancestor(path))
+    return int(stat.f_blocks * stat.f_frsize), int(stat.f_bavail * stat.f_frsize)
+
+
+def next_backup_path(path: Path) -> Path:
+    """Return an unused backup path (<name>.bak, then <name>.bak1, <name>.bak2, ...)."""
+    candidate = path.with_name(f"{path.name}.bak")
+    if not candidate.exists():
+        return candidate
+    index = 1
+    while True:
+        numbered = path.with_name(f"{path.name}.bak{index}")
+        if not numbered.exists():
+            return numbered
+        index += 1
+
+
+def atomic_write_text_with_backup(path: Path, content: str, max_mode: int = 0o640) -> Path:
+    """Back up *path* and atomically replace it with *content*, preserving restricted mode."""
+    if path.exists():
+        target_mode = (path.stat().st_mode & 0o777) & max_mode
+        backup_path = next_backup_path(path)
+        backup_path.write_bytes(path.read_bytes())
+        os.chmod(backup_path, target_mode)
+        fsync_file(backup_path)
+    else:
+        target_mode = max_mode
+        backup_path = next_backup_path(path)
+
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp_path.write_bytes(content.encode("utf-8"))
+        os.chmod(tmp_path, target_mode)
+        fsync_file(tmp_path)
+        atomic_replace(tmp_path, path)
+        fsync_dir(path.parent)
+    except BaseException:
+        unlink_if_exists(tmp_path)
+        raise
+    return backup_path
 
 
 def _fsync_path(path: Path, flags: int) -> None:

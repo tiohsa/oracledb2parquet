@@ -35,6 +35,10 @@ from oracle2parquet.adapters.outbound.in_memory_planning import (
     InMemoryMinMaxProvider,
     InMemoryPlanningSchemaCatalog,
 )
+from oracle2parquet.adapters.outbound.in_memory_recommendation import (
+    InMemoryHostResourceProvider,
+    InMemoryTableStatsProvider,
+)
 from oracle2parquet.adapters.outbound.parquet_writer import PyArrowParquetWriter
 from oracle2parquet.domain.config import AppConfig, TableConfig
 from oracle2parquet.domain.errors import (
@@ -45,6 +49,7 @@ from oracle2parquet.domain.errors import (
     RowCountMismatchError,
     UnsupportedOracleTypeError,
 )
+from oracle2parquet.domain.recommendation import HostResources, TableStats
 from oracle2parquet.domain.schema import ColumnSpec, TableIdentifier
 
 ORDERS_ID = TableIdentifier("APP", "ORDERS")
@@ -651,3 +656,136 @@ def test_e2e_cli_rejects_invalid_log_rotation_config(
 
     assert code == EXIT_ERROR
     assert "log_backup_count must be at least 1" in captured.out
+
+
+def test_validate_outputs_recommendations_without_modifying_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _write_config(tmp_path)
+    before = cfg.read_text(encoding="utf-8")
+    runtime = CliRuntime(
+        schema_catalog=InMemoryPlanningSchemaCatalog({ORDERS_ID: ORDERS_COLS}),
+        min_max_provider=InMemoryMinMaxProvider({(ORDERS_ID, "ID"): (1, 100)}),
+        chunk_reader=InMemoryChunkReader({}),
+        disk_monitor=InMemoryDiskSpaceMonitor(10_000_000),
+        host_resource_provider=InMemoryHostResourceProvider(
+            HostResources(4, 16 * 1024**3, 200 * 1024**3, 180 * 1024**3)
+        ),
+        table_stats_provider=InMemoryTableStatsProvider(
+            {ORDERS_ID: TableStats(num_rows=500_000, avg_row_len=128)}
+        ),
+    )
+
+    code = main(["--config", str(cfg), "--validate"], runtime=runtime)
+    out = capsys.readouterr().out
+
+    assert code == EXIT_OK
+    assert "recommended [global]:" in out
+    assert "recommended table APP.ORDERS:" in out
+    assert cfg.read_text(encoding="utf-8") == before
+    assert not (tmp_path / "config.toml.bak").exists()
+
+
+def test_validate_apply_recommendations_updates_config_and_revalidates(tmp_path: Path) -> None:
+    cfg = _write_config(tmp_path)
+    runtime = CliRuntime(
+        schema_catalog=InMemoryPlanningSchemaCatalog({ORDERS_ID: ORDERS_COLS}),
+        min_max_provider=InMemoryMinMaxProvider({(ORDERS_ID, "ID"): (1, 100)}),
+        chunk_reader=InMemoryChunkReader({}),
+        disk_monitor=InMemoryDiskSpaceMonitor(100 * 1024**3),
+        host_resource_provider=InMemoryHostResourceProvider(
+            HostResources(4, 16 * 1024**3, 200 * 1024**3, 180 * 1024**3)
+        ),
+        table_stats_provider=InMemoryTableStatsProvider(
+            {ORDERS_ID: TableStats(num_rows=500_000, avg_row_len=128)}
+        ),
+    )
+
+    first = main(["--config", str(cfg), "--validate", "--apply-recommendations"], runtime=runtime)
+    second = main(["--config", str(cfg), "--validate"], runtime=runtime)
+    reloaded = TomlConfigLoader().load_app_config(cfg)
+
+    assert (first, second) == (EXIT_OK, EXIT_OK)
+    assert (tmp_path / "config.toml.bak").is_file()
+    assert reloaded.disk_free_threshold_bytes == 20 * 1024**3
+
+
+def test_apply_recommendations_requires_validate_and_skips_on_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _write_config(tmp_path)
+    before = cfg.read_text(encoding="utf-8")
+
+    err_code = main(["--config", str(cfg), "--apply-recommendations"], runtime=_make_runtime())
+    err_out = capsys.readouterr().out
+    disk_fail = main(
+        ["--config", str(cfg), "--validate", "--apply-recommendations"],
+        runtime=_make_runtime(available_bytes=1),
+    )
+
+    assert err_code == EXIT_ERROR
+    assert "--apply-recommendations requires --validate" in err_out
+    assert disk_fail == EXIT_DISK_FULL
+    assert cfg.read_text(encoding="utf-8") == before
+    assert not (tmp_path / "config.toml.bak").exists()
+
+
+def test_validate_apply_skips_chunk_width_when_table_run_exists(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _write_config(tmp_path, chunk_width=10)
+    runtime = CliRuntime(
+        schema_catalog=InMemoryPlanningSchemaCatalog({ORDERS_ID: ORDERS_COLS}),
+        min_max_provider=InMemoryMinMaxProvider({(ORDERS_ID, "ID"): (0, 20)}),
+        chunk_reader=InMemoryChunkReader(
+            {"c000001": [[[1, Decimal("10"), datetime(2025, 1, 1), "A"]]],
+             "c000002": [[[15, Decimal("20"), datetime(2025, 1, 1), "B"]]],
+             "null": [[[None, Decimal("30"), datetime(2025, 1, 1), "N"]]]}
+        ),
+        disk_monitor=InMemoryDiskSpaceMonitor(100 * 1024**3),
+        backoff=RecordingBackoff(),
+        host_resource_provider=InMemoryHostResourceProvider(
+            HostResources(4, 16 * 1024**3, 200 * 1024**3, 180 * 1024**3)
+        ),
+    )
+    assert main(["--config", str(cfg)], runtime=runtime) == EXIT_OK
+    code = main(["--config", str(cfg), "--validate", "--apply-recommendations"], runtime=runtime)
+    out = capsys.readouterr().out
+
+    assert code == EXIT_OK
+    assert "skip chunk_width update for APP.ORDERS" in out
+    assert TomlConfigLoader().load_app_config(cfg).tables[0].chunk_width == 10
+
+
+def test_validate_warns_when_available_disk_below_recommended_threshold(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _write_config(tmp_path)
+    low_runtime = CliRuntime(
+        schema_catalog=InMemoryPlanningSchemaCatalog({ORDERS_ID: ORDERS_COLS}),
+        min_max_provider=InMemoryMinMaxProvider({(ORDERS_ID, "ID"): (1, 100)}),
+        chunk_reader=InMemoryChunkReader({}),
+        disk_monitor=InMemoryDiskSpaceMonitor(10 * 1024**3),
+        host_resource_provider=InMemoryHostResourceProvider(
+            HostResources(4, 16 * 1024**3, 200 * 1024**3, 10 * 1024**3)
+        ),
+    )
+    ok_runtime = CliRuntime(
+        schema_catalog=InMemoryPlanningSchemaCatalog({ORDERS_ID: ORDERS_COLS}),
+        min_max_provider=InMemoryMinMaxProvider({(ORDERS_ID, "ID"): (1, 100)}),
+        chunk_reader=InMemoryChunkReader({}),
+        disk_monitor=InMemoryDiskSpaceMonitor(100 * 1024**3),
+        host_resource_provider=InMemoryHostResourceProvider(
+            HostResources(4, 16 * 1024**3, 200 * 1024**3, 100 * 1024**3)
+        ),
+    )
+
+    low_code = main(["--config", str(cfg), "--validate"], runtime=low_runtime)
+    low_out = capsys.readouterr().out
+    ok_code = main(["--config", str(cfg), "--validate"], runtime=ok_runtime)
+    ok_out = capsys.readouterr().out
+
+    assert (low_code, ok_code) == (EXIT_OK, EXIT_OK)
+    assert "WARNING" in low_out
+    assert "exit=3" in low_out
+    assert "may trigger disk guard" not in ok_out

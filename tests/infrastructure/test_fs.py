@@ -8,9 +8,12 @@ from pathlib import Path
 from oracle2parquet.infrastructure.fs import (
     apply_secure_umask,
     atomic_replace,
+    atomic_write_text_with_backup,
     fsync_dir,
     fsync_file,
+    get_filesystem_space,
     get_free_bytes,
+    next_backup_path,
     remove_tree_if_exists,
     restrict_file_mode,
     unlink_if_exists,
@@ -92,3 +95,23 @@ def test_unlink_if_exists_is_idempotent(tmp_path: Path) -> None:
 
     unlink_if_exists(target)
     assert not target.exists()
+
+
+def test_get_filesystem_space_and_sequential_backups(tmp_path: Path) -> None:
+    total, avail = get_filesystem_space(tmp_path / "missing_sub")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("v0", encoding="utf-8")
+    cfg.chmod(0o644)
+
+    bak0 = atomic_write_text_with_backup(cfg, "v1")
+    bak1 = atomic_write_text_with_backup(cfg, "v2")
+    bak2 = next_backup_path(cfg)
+
+    assert total >= avail > 0
+    assert (bak0.name, bak1.name, bak2.name) == (
+        "config.toml.bak",
+        "config.toml.bak1",
+        "config.toml.bak2",
+    )
+    assert (bak0.read_text(encoding="utf-8"), cfg.read_text(encoding="utf-8")) == ("v0", "v2")
+    assert stat.S_IMODE(cfg.stat().st_mode) == 0o640

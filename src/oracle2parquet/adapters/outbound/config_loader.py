@@ -496,6 +496,24 @@ def _build_app_config(
     )
 
 
+def validate_toml_content(raw_toml: str) -> AppConfig:
+    """Parse, validate, and build AppConfig from a TOML string."""
+    try:
+        parsed = tomllib.loads(raw_toml)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigurationError(f"invalid TOML content: {exc}") from exc
+    _reject_embedded_credentials(parsed)
+    _validate_allowed_keys(parsed, _ALLOWED_TOP_KEYS, "top-level")
+
+    global_cfg = _parse_global_section(parsed.get("global", {}))
+    raw_tables = parsed.get("tables", [])
+    if not isinstance(raw_tables, list):
+        raise ConfigurationError("'tables' must be an array of tables ([[tables]])")
+
+    tables = tuple(_parse_table_entry(entry) for entry in raw_tables)
+    return _build_app_config(global_cfg, tables)
+
+
 class TomlConfigLoader(ConfigLoaderPort):
     """Load AppConfig from a TOML file and OracleCredentials from environment variables."""
 

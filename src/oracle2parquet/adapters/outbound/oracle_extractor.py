@@ -21,6 +21,7 @@ from oracle2parquet.domain.errors import (
     PermanentOracleError,
     TransientOracleError,
 )
+from oracle2parquet.domain.recommendation import TableStats
 from oracle2parquet.domain.schema import (
     ArrowColumnType,
     ColumnSpec,
@@ -392,13 +393,18 @@ def _decimal_output_type_handler(
     return None
 
 
+_DATA_LENGTH_COL_INDEX = 5
+
+
 def _row_to_column_spec(row: Sequence[object]) -> ColumnSpec:
+    raw_len = row[_DATA_LENGTH_COL_INDEX] if len(row) > _DATA_LENGTH_COL_INDEX else None
     return ColumnSpec(
         name=str(row[0]),
         data_type=str(row[1]),
         precision=int(row[2]) if isinstance(row[2], (int, Decimal)) else None,
         scale=int(row[3]) if isinstance(row[3], (int, Decimal)) else None,
         nullable=str(row[4]).upper() != "N",
+        data_length=int(raw_len) if isinstance(raw_len, (int, Decimal)) else None,
     )
 
 
@@ -519,7 +525,7 @@ class OracleThinAdapter:
     def list_columns(self, table: TableIdentifier) -> tuple[ColumnSpec, ...]:
         """Query ALL_TAB_COLUMNS filtered strictly by OWNER and TABLE_NAME."""
         sql = (
-            "SELECT COLUMN_NAME, DATA_TYPE, DATA_PRECISION, DATA_SCALE, NULLABLE "
+            "SELECT COLUMN_NAME, DATA_TYPE, DATA_PRECISION, DATA_SCALE, NULLABLE, DATA_LENGTH "
             "FROM ALL_TAB_COLUMNS "
             "WHERE OWNER = :owner AND TABLE_NAME = :table_name "
             "ORDER BY COLUMN_ID"
@@ -533,6 +539,38 @@ class OracleThinAdapter:
             finally:
                 self._log_sql(sql, binds, time.monotonic() - started)
             return tuple(_row_to_column_spec(row) for row in rows)
+
+    def get_table_stats(self, table: TableIdentifier) -> TableStats | None:
+        """Query optional NUM_ROWS and AVG_ROW_LEN from ALL_TABLES, or None on fallback."""
+        sql = (
+            "SELECT NUM_ROWS, AVG_ROW_LEN "
+            "FROM ALL_TABLES "
+            "WHERE OWNER = :owner AND TABLE_NAME = :table_name"
+        )
+        binds: dict[str, object] = {"owner": table.owner, "table_name": table.table_name}
+        try:
+            with self._managed_connection() as conn, conn.cursor() as cursor:
+                started = time.monotonic()
+                try:
+                    cursor.execute(sql, binds)
+                    row = cursor.fetchone()
+                finally:
+                    self._log_sql(sql, binds, time.monotonic() - started)
+        except Exception as exc:
+            if self._logger is not None:
+                self._logger.warning(
+                    "failed to query ALL_TABLES stats for %s; using fallback: %s",
+                    table.qualified_name,
+                    exc,
+                )
+            return None
+        if row is None:
+            return None
+        num_rows = int(row[0]) if isinstance(row[0], (int, Decimal)) else None
+        avg_row_len = int(row[1]) if isinstance(row[1], (int, Decimal)) else None
+        if num_rows is None and avg_row_len is None:
+            return None
+        return TableStats(num_rows=num_rows, avg_row_len=avg_row_len)
 
     def _fetch_scalar_boundary(
         self, cursor: Any, sql: str, binds: dict[str, object]
