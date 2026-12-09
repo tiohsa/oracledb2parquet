@@ -119,33 +119,38 @@
 - なお、CLI 引数構文エラー（`_SpecArgumentParser`）を含むすべての設定・検証系異常終了は終了コード `1` とし、シグナル中断（終了コード `2`）と衝突させない。
 - **環境変数（Oracle 接続時必須）**: `ORACLE_USER`、`ORACLE_PASSWORD`（`OracleCredentials.__repr__` およびログ上でマスク）、`ORACLE_DSN`。TOML 設定ファイル内への認証情報キーの埋め込みは拒否される（`ConfigurationError`）。
 - **TOML 設定スキーマとデフォルト値（`domain/config.py`, `adapters/outbound/config_loader.py`）**:
+  - 単位付きサイズ／件数表記の共通仕様（大文字小文字不問、数値・単位間の任意空白可、小数対応・`Decimal` 演算の整数切り捨て）:
+    - **バイトサイズ文字列**（`^\d+(?:\.\d+)?\s*(b|k|kb|kib|m|mb|mib|g|gb|gib|t|tb|tib)$`、1024 進数: `B=1`, `K/KB/KiB=1024`, `M/MB/MiB=1024^2`, `G/GB/GiB=1024^3`, `T/TB/TiB=1024^4`）: `max_batch_bytes`, `max_part_bytes`, `disk_free_threshold_bytes`, `log_max_bytes` で整数と併用可。
+    - **行数・件数文字列**（`^\d+(?:\.\d+)?\s*(k|m|g)$`、1000 進数: `K=10^3`, `M=10^6`, `G=10^9`）: `fetch_size`, `batch_rows`, `max_part_rows`, `max_chunks`, および `[[tables]].chunk_width`（`split_key_type = "int"` 時）で整数と併用可。
   - **`[global]`**:
     - `output_dir`: `"/var/lib/oracle2parquet/output"`
     - `state_db_path`: `"/var/lib/oracle2parquet/state.db"`
     - `parallelism`: `1`（許容範囲 `1..4`）
-    - `fetch_size`: `10_000`
-    - `batch_rows`: `100_000`（※予約・未配線: パース／検証および `ExtractTableInput` への引き渡しまで実装済みだが、現行の `ExtractTableUseCase` / `PyArrowParquetWriter` では未使用）
-    - `max_batch_bytes`: `67_108_864`（`64 MiB`。※予約・未配線: パース／検証済みだが、現行のストリーミング書き出しでは未使用）
-    - `max_part_bytes`: `209_715_200`（`200 MiB`）
-    - `max_part_rows`: `1_000_000`
-    - `disk_free_threshold_bytes`: `53_687_091_200`（`50 GiB`）
-    - `max_chunks`: `10_000`
+    - `fetch_size`: `10_000`（整数または件数文字列、変換後 `>= 1`）
+    - `batch_rows`: `100_000`（整数または件数文字列、変換後 `>= 1`。※予約・未配線: パース／検証および `ExtractTableInput` への引き渡しまで実装済みだが、現行の `ExtractTableUseCase` / `PyArrowParquetWriter` では未使用）
+    - `max_batch_bytes`: `67_108_864`（`64 MiB`、整数またはバイトサイズ文字列、変換後 `>= 1`。※予約・未配線: パース／検証済みだが、現行のストリーミング書き出しでは未使用）
+    - `max_part_bytes`: `209_715_200`（`200 MiB`、整数またはバイトサイズ文字列、変換後 `>= 1`）
+    - `max_part_rows`: `1_000_000`（整数または件数文字列、変換後 `>= 1`）
+    - `disk_free_threshold_bytes`: `53_687_091_200`（`50 GiB`、整数またはバイトサイズ文字列、変換後 `>= 0`）
+    - `max_chunks`: `10_000`（整数または件数文字列、変換後 `>= 1`）
     - `max_retries`: `3`
     - `retry_backoff_seconds`: `5.0`
     - `log_level`: `"INFO"`
     - `log_file`: `None`（未設定時はファイル出力なし）
+    - `log_max_bytes`: `52_428_800`（`50 MiB`、整数またはバイトサイズ文字列、変換後 `>= 0`、`0` 指定でローテーション無効）
+    - `log_backup_count`: `5`（`log_max_bytes > 0` 時は `1` 以上必須）
   - **`[[tables]]`**:
     - `owner`（必須）、`table_name`（必須）
     - `alias`（任意。SQL 結合／列参照用の主テーブルエイリアス。省略時は大文字正規化した `table_name`）
     - `enabled`: `true`
     - `mode`: `"full"` | `"chunked"`
     - `split_key`（`chunked` 時必須。主テーブル列、または主テーブルエイリアス修飾 `"ALIAS.COL"`）、`split_key_type`: `"int"` | `"datetime"`（`chunked` 時必須）
-    - `chunk_width`（`chunked` 時必須。整数、または `datetime` 用の期間文字列 `\d+[dhms]`／整数秒数）
+    - `chunk_width`（`chunked` 時必須。`int` 型時は正の整数または件数文字列 `K/M/G`、`datetime` 型時は期間文字列 `\d+[dhms]`／整数秒数）
     - `range_start`, `range_end`（`chunked` 専用・任意。naive `datetime`/`date` または `int`）
     - `include_null_chunk`: `false`
     - `verify_count`: `false`
-    - `fetch_size`（任意。`[global]` 上書き）
-    - `batch_rows`（任意。`[global]` 上書き。※予約・未配線）
+    - `fetch_size`（任意。`[global]` 上書き、整数または件数文字列、変換後 `>= 1`）
+    - `batch_rows`（任意。`[global]` 上書き、整数または件数文字列、変換後 `>= 1`。※予約・未配線）
     - `columns`（任意。抽出対象列リスト。要素は `"COL"` / `"ALIAS.COL"` 文字列または `{ source = "...", alias = "..." }` テーブル。省略時は主テーブルの全列）
     - `joins`（任意。構造化結合定義リスト。各要素は `type = "inner" | "left"`, `owner`, `table_name`, `alias`, `on = [{ left = "ALIAS.COL", right = "ALIAS.COL" }]`）
 - **通常実行 / Resume**: 設定上の有効テーブル（`enabled = true`、または `--table` 指定テーブル）を抽出し、完了済みチャンク（`completed`）は自動スキップ、`pending` / `failed` チャンクを実行する。`columns`・`joins`・`alias` は `config_hash` に含まれ、変更時は Resume 整合性エラー（終了コード `1`）となる。
@@ -210,7 +215,7 @@
     2. **チャンク計画連続性＋前後 `MIN`/`MAX` 比較（`chunked` モード）**: 計画生成時にチャンク境界の隙間・重複がないことを検証し、初回計画時に SQLite へ永続化した `MIN`/`MAX` とテーブル完了時の `MIN`/`MAX` を比較する。`range_start` / `range_end` が指定されている場合は、初回および完了時の `MIN`/`MAX` ともに同一の範囲フィルタ（`start <= col <= end` 等）のもとで評価する。不一致を検知した場合は更新停止前提の違反とみなし、マニフェストへ記録のうえエラー終了（終了コード `1`）とする（注: 既存行の削除・中間範囲の更新・`NULL` 行の変化は本チェックでは検知不可）。
   - **任意実行（オプトイン・デフォルト OFF）**:
     1. **全件 `COUNT(*)` 突合（`verify_count = true` / `--verify-count`）**: 小規模テーブルや明示指定時のみ実行する。`range_start` / `range_end` が指定されている場合は同一の範囲フィルタを適用して `COUNT(*)` を評価し、さらに `include_null_chunk = true` の場合は `OR col IS NULL` を含めて集計する。不一致時は `RowCountMismatchError`（終了コード `1`）となる。Oracle SE2 上の TB 級テーブルで全件 `COUNT(*)` 突合が必要な場合は、PK または `NOT NULL` 列インデックスによる `INDEX FAST FULL SCAN` の可否を事前に実行計画で確認したうえで、ツール本体と分離した外部検証ステップとして実行する。なお `ALL_TABLES.NUM_ROWS` は統計概算値であり、1 件単位の整合性検証には使用しない。
-- **ログ出力**: 標準出力および設定された `log_file` へ進捗・件数・経過時間・エラー詳細を出力し、ログレベル（`DEBUG` / `INFO` / `WARN` / `ERROR`）を TOML `[global].log_level` または `--log-level` で設定できる。
+- **ログ出力**: 標準出力および設定された `log_file` へ進捗・件数・経過時間・エラー詳細を出力し、ログレベル（`DEBUG` / `INFO` / `WARN` / `ERROR`）を TOML `[global].log_level` または `--log-level` で設定できる。`log_file` 指定時かつ `log_max_bytes > 0` の場合はサイズベースでローテーションし、ローカルタイムゾーン日時付きバックアップ `<log_file>.<YYYYMMDDHHMMSS>`（同一秒重複時は `.<連番>`）へ退避して最大 `log_backup_count` 世代を保持する（全世代で機密マスク適用）。
 - **ドメインエラー種別（`domain/errors.py`）**:
   - 基底例外 `DomainError` の配下に以下の例外型を定義する:
     - `UnsupportedOracleTypeError`、`InvalidTableNameError`、`ConfigurationError`、`MaxChunksExceededError`、`ConfigHashMismatchError`、`RowCountMismatchError`、`PermanentOracleError`（終了コード `1`）

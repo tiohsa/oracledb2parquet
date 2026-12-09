@@ -7,6 +7,7 @@ import re
 import tomllib
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, TypeGuard, cast
 
@@ -14,6 +15,8 @@ from oracle2parquet.domain.config import (
     DEFAULT_BATCH_ROWS,
     DEFAULT_DISK_FREE_THRESHOLD_BYTES,
     DEFAULT_FETCH_SIZE,
+    DEFAULT_LOG_BACKUP_COUNT,
+    DEFAULT_LOG_MAX_BYTES,
     DEFAULT_MAX_BATCH_BYTES,
     DEFAULT_MAX_CHUNKS,
     DEFAULT_MAX_PART_BYTES,
@@ -66,6 +69,8 @@ _ALLOWED_GLOBAL_KEYS: frozenset[str] = frozenset(
         "retry_backoff_seconds",
         "log_level",
         "log_file",
+        "log_max_bytes",
+        "log_backup_count",
     }
 )
 _ALLOWED_TABLE_KEYS: frozenset[str] = frozenset(
@@ -94,6 +99,28 @@ _ALLOWED_JOIN_ON_KEYS: frozenset[str] = frozenset({"left", "right"})
 _QUALIFIED_PARTS_COUNT = 2
 _DURATION_RE = re.compile(r"^(\d+)([dhms])$")
 _DURATION_UNITS: dict[str, str] = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
+_KIB = 1024
+_MIB = _KIB * 1024
+_GIB = _MIB * 1024
+_TIB = _GIB * 1024
+_SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(b|k|kb|kib|m|mb|mib|g|gb|gib|t|tb|tib)$")
+_BYTE_SIZE_UNITS: dict[str, int] = {
+    "b": 1,
+    "k": _KIB,
+    "kb": _KIB,
+    "kib": _KIB,
+    "m": _MIB,
+    "mb": _MIB,
+    "mib": _MIB,
+    "g": _GIB,
+    "gb": _GIB,
+    "gib": _GIB,
+    "t": _TIB,
+    "tb": _TIB,
+    "tib": _TIB,
+}
+_COUNT_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(k|m|g)$")
+_COUNT_UNITS: dict[str, int] = {"k": 1_000, "m": 1_000_000, "g": 1_000_000_000}
 
 
 def _is_strict_int(value: object) -> TypeGuard[int]:
@@ -121,6 +148,45 @@ def _reject_embedded_credentials(node: Any) -> None:
             _reject_embedded_credentials(item)
 
 
+def _parse_scaled_int(
+    raw_value: Any,
+    field_name: str,
+    pattern: re.Pattern[str],
+    units: Mapping[str, int],
+    example_hint: str,
+) -> int:
+    if _is_strict_int(raw_value):
+        return raw_value
+    if isinstance(raw_value, str):
+        match = pattern.match(raw_value.strip().lower())
+        if match is None:
+            raise ConfigurationError(
+                f"invalid {field_name} {raw_value!r}; expected an integer or {example_hint}"
+            )
+        return int(Decimal(match.group(1)) * units[match.group(2)])
+    raise ConfigurationError(f"{field_name} must be an integer or {example_hint}")
+
+
+def _parse_byte_size(raw_value: Any, field_name: str) -> int:
+    return _parse_scaled_int(
+        raw_value,
+        field_name,
+        _SIZE_RE,
+        _BYTE_SIZE_UNITS,
+        "byte size string (e.g. '10MB', '1.5G', '50GiB')",
+    )
+
+
+def _parse_count_size(raw_value: Any, field_name: str) -> int:
+    return _parse_scaled_int(
+        raw_value,
+        field_name,
+        _COUNT_RE,
+        _COUNT_UNITS,
+        "count string (e.g. '10K', '1.5M', '1G')",
+    )
+
+
 def _parse_datetime_chunk_width(raw_width: Any) -> timedelta:
     if _is_strict_int(raw_width):
         return timedelta(seconds=raw_width)
@@ -145,9 +211,7 @@ def _parse_chunk_width(
         return None
     if split_key_type == "datetime":
         return _parse_datetime_chunk_width(raw_width)
-    if _is_strict_int(raw_width):
-        return raw_width
-    raise ConfigurationError("int chunk_width must be an integer")
+    return _parse_count_size(raw_width, "int chunk_width")
 
 
 def _parse_datetime_boundary(raw_value: Any, field_name: str) -> datetime:
@@ -323,6 +387,9 @@ def _parse_table_entry(entry: Any) -> TableConfig:
         ),
     )
 
+    raw_fetch_size = entry.get("fetch_size")
+    raw_batch_rows = entry.get("batch_rows")
+
     return TableConfig(
         owner=owner,
         table_name=table_name,
@@ -338,8 +405,16 @@ def _parse_table_entry(entry: Any) -> TableConfig:
         range_end=_parse_range_boundary(entry.get("range_end"), split_key_type, "range_end"),
         include_null_chunk=bool(entry.get("include_null_chunk", False)),
         verify_count=bool(entry.get("verify_count", False)),
-        fetch_size=entry.get("fetch_size"),
-        batch_rows=entry.get("batch_rows"),
+        fetch_size=(
+            _parse_count_size(raw_fetch_size, "fetch_size")
+            if raw_fetch_size is not None
+            else None
+        ),
+        batch_rows=(
+            _parse_count_size(raw_batch_rows, "batch_rows")
+            if raw_batch_rows is not None
+            else None
+        ),
         columns=_parse_columns(entry.get("columns")),
         joins=_parse_joins(entry.get("joins")),
     )
@@ -385,21 +460,38 @@ def _build_app_config(
         output_dir=Path(global_cfg.get("output_dir", DEFAULT_OUTPUT_DIR)),
         state_db_path=Path(global_cfg.get("state_db_path", DEFAULT_STATE_DB_PATH)),
         parallelism=global_cfg.get("parallelism", 1),
-        fetch_size=global_cfg.get("fetch_size", DEFAULT_FETCH_SIZE),
-        batch_rows=global_cfg.get("batch_rows", DEFAULT_BATCH_ROWS),
-        max_batch_bytes=global_cfg.get("max_batch_bytes", DEFAULT_MAX_BATCH_BYTES),
-        max_part_bytes=global_cfg.get("max_part_bytes", DEFAULT_MAX_PART_BYTES),
-        max_part_rows=global_cfg.get("max_part_rows", DEFAULT_MAX_PART_ROWS),
-        disk_free_threshold_bytes=global_cfg.get(
-            "disk_free_threshold_bytes", DEFAULT_DISK_FREE_THRESHOLD_BYTES
+        fetch_size=_parse_count_size(
+            global_cfg.get("fetch_size", DEFAULT_FETCH_SIZE), "fetch_size"
         ),
-        max_chunks=global_cfg.get("max_chunks", DEFAULT_MAX_CHUNKS),
+        batch_rows=_parse_count_size(
+            global_cfg.get("batch_rows", DEFAULT_BATCH_ROWS), "batch_rows"
+        ),
+        max_batch_bytes=_parse_byte_size(
+            global_cfg.get("max_batch_bytes", DEFAULT_MAX_BATCH_BYTES), "max_batch_bytes"
+        ),
+        max_part_bytes=_parse_byte_size(
+            global_cfg.get("max_part_bytes", DEFAULT_MAX_PART_BYTES), "max_part_bytes"
+        ),
+        max_part_rows=_parse_count_size(
+            global_cfg.get("max_part_rows", DEFAULT_MAX_PART_ROWS), "max_part_rows"
+        ),
+        disk_free_threshold_bytes=_parse_byte_size(
+            global_cfg.get("disk_free_threshold_bytes", DEFAULT_DISK_FREE_THRESHOLD_BYTES),
+            "disk_free_threshold_bytes",
+        ),
+        max_chunks=_parse_count_size(
+            global_cfg.get("max_chunks", DEFAULT_MAX_CHUNKS), "max_chunks"
+        ),
         max_retries=global_cfg.get("max_retries", DEFAULT_MAX_RETRIES),
         retry_backoff_seconds=float(
             global_cfg.get("retry_backoff_seconds", DEFAULT_RETRY_BACKOFF_SECONDS)
         ),
         log_level=_parse_log_level(global_cfg.get("log_level", "INFO")),
         log_file=log_file,
+        log_max_bytes=_parse_byte_size(
+            global_cfg.get("log_max_bytes", DEFAULT_LOG_MAX_BYTES), "log_max_bytes"
+        ),
+        log_backup_count=global_cfg.get("log_backup_count", DEFAULT_LOG_BACKUP_COUNT),
         tables=tables,
     )
 

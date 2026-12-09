@@ -62,6 +62,7 @@ def _write_config(
     chunk_width: int = 10,
     log_file: Path | None = None,
     extra_table: bool = False,
+    extra_global: str = "",
 ) -> Path:
     output_dir = tmp_path / "output"
     state_db = tmp_path / "state.db"
@@ -81,6 +82,7 @@ def _write_config(
         "max_part_rows = 100\n"
         "max_chunks = 100\n"
         f"{log_line}"
+        f"{extra_global}"
         "\n[[tables]]\n"
         'owner = "APP"\n'
         'table_name = "ORDERS"\n'
@@ -586,3 +588,66 @@ def test_e2e_cli_extracts_joined_selected_columns_and_detects_hash_change(
     assert pq.read_schema(pq_files[0]).names == ["ID", "CUSTOMER_NAME"]
     cfg.write_text(base_toml.replace('"O.ID", ', ""), encoding="utf-8")
     assert main(["--config", str(cfg), "--validate"], runtime=runtime) == EXIT_ERROR
+
+
+def test_e2e_cli_rotates_log_file_within_backup_limit(tmp_path: Path) -> None:
+    log_file = tmp_path / "cli_rot.log"
+    cfg = _write_config(
+        tmp_path,
+        log_file=log_file,
+        extra_global="log_max_bytes = 120\nlog_backup_count = 2\n",
+    )
+    code = main(["--config", str(cfg), "--verify-count"], runtime=_make_runtime(total_count=3))
+    backups = list(tmp_path.glob("cli_rot.log.20*"))
+
+    assert code == EXIT_OK
+    assert log_file.is_file()
+    assert 1 <= len(backups) <= 2
+
+
+def test_e2e_cli_redacts_secret_across_rotated_log_generations(tmp_path: Path) -> None:
+    log_file = tmp_path / "cli_sec.log"
+    secret = "CliRotSecret#2026"
+    cfg = _write_config(
+        tmp_path,
+        log_file=log_file,
+        extra_table=True,
+        extra_global="log_max_bytes = 90\nlog_backup_count = 3\n",
+    )
+    loader = TomlConfigLoader(
+        env={"ORACLE_USER": "scott", "ORACLE_PASSWORD": secret, "ORACLE_DSN": "db:1521/orcl"}
+    )
+
+    class _FailSecondCatalog(InMemoryPlanningSchemaCatalog):
+        def list_columns(self, table: TableIdentifier) -> tuple[ColumnSpec, ...]:
+            if table == ITEMS_ID:
+                raise DiskSpaceExhaustedError(f"failed near {secret}")
+            return super().list_columns(table)
+
+    runtime = CliRuntime(
+        config_loader=loader,
+        schema_catalog=_FailSecondCatalog({ORDERS_ID: ORDERS_COLS}),
+        min_max_provider=InMemoryMinMaxProvider({(ORDERS_ID, "ID"): (0, 20)}),
+        disk_monitor=InMemoryDiskSpaceMonitor(10_000_000),
+    )
+    code = main(["--config", str(cfg), "--validate", "--log-level", "DEBUG"], runtime=runtime)
+    all_logs = [p.read_text(encoding="utf-8") for p in tmp_path.glob("cli_sec.log*")]
+
+    assert code == EXIT_DISK_FULL
+    assert len(all_logs) >= 2
+    assert all(secret not in text for text in all_logs)
+    assert any("[REDACTED]" in text for text in all_logs)
+
+
+def test_e2e_cli_rejects_invalid_log_rotation_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _write_config(
+        tmp_path,
+        extra_global="log_max_bytes = 1024\nlog_backup_count = 0\n",
+    )
+    code = main(["--config", str(cfg), "--validate"], runtime=_make_runtime())
+    captured = capsys.readouterr()
+
+    assert code == EXIT_ERROR
+    assert "log_backup_count must be at least 1" in captured.out

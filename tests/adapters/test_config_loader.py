@@ -254,3 +254,187 @@ def test_rejects_malformed_columns_and_joins_in_toml(
     cfg_path = _write_toml(tmp_path, f"{_BASE_TABLE}{extra_toml}")
     with pytest.raises(ConfigurationError, match=expected_match):
         TomlConfigLoader().load_app_config(cfg_path)
+
+
+@pytest.mark.parametrize(
+    ("global_extra", "expected_max_bytes", "expected_backup_count"),
+    [
+        ("", 52_428_800, 5),
+        ("log_max_bytes = 2048\nlog_backup_count = 3\n", 2048, 3),
+        ("log_max_bytes = 0\nlog_backup_count = 0\n", 0, 0),
+    ],
+)
+def test_parses_log_rotation_settings_from_toml(
+    tmp_path: Path,
+    global_extra: str,
+    expected_max_bytes: int,
+    expected_backup_count: int,
+) -> None:
+    cfg_path = _write_toml(tmp_path, f"[global]\n{global_extra}{_BASE_TABLE}")
+    cfg = TomlConfigLoader().load_app_config(cfg_path)
+    assert cfg.log_max_bytes == expected_max_bytes
+    assert cfg.log_backup_count == expected_backup_count
+
+
+@pytest.mark.parametrize(
+    ("global_extra", "expected_match"),
+    [
+        ("log_max_bytes = -1\n", "log_max_bytes must be non-negative"),
+        ("log_max_bytes = true\n", "log_max_bytes must be an integer or byte size string"),
+        ('log_max_bytes = "10PB"\n', "invalid log_max_bytes"),
+        ("log_backup_count = -1\n", "log_backup_count must be non-negative"),
+        (
+            "log_max_bytes = 1024\nlog_backup_count = 0\n",
+            "log_backup_count must be at least 1 when log_max_bytes > 0",
+        ),
+    ],
+)
+def test_rejects_invalid_log_rotation_settings_in_toml(
+    tmp_path: Path, global_extra: str, expected_match: str
+) -> None:
+    cfg_path = _write_toml(tmp_path, f"[global]\n{global_extra}{_BASE_TABLE}")
+    with pytest.raises(ConfigurationError, match=expected_match):
+        TomlConfigLoader().load_app_config(cfg_path)
+
+
+@pytest.mark.parametrize(
+    ("field", "raw_value", "expected"),
+    [
+        ("max_batch_bytes", '"512B"', 512),
+        ("max_batch_bytes", '"64K"', 64 * 1024),
+        ("max_batch_bytes", '"64KB"', 64 * 1024),
+        ("max_batch_bytes", '"64KiB"', 64 * 1024),
+        ("max_part_bytes", '"10MB"', 10 * 1024 * 1024),
+        ("max_part_bytes", '" 10 mb "', 10 * 1024 * 1024),
+        ("max_part_bytes", '"200MiB"', 200 * 1024 * 1024),
+        ("max_part_bytes", '"1.2MB"', 1_258_291),
+        ("disk_free_threshold_bytes", '"1.5G"', 1_610_612_736),
+        ("disk_free_threshold_bytes", '"50GB"', 50 * 1024**3),
+        ("disk_free_threshold_bytes", '"50 GiB"', 50 * 1024**3),
+        ("disk_free_threshold_bytes", '"1T"', 1024**4),
+        ("disk_free_threshold_bytes", '"1TB"', 1024**4),
+        ("disk_free_threshold_bytes", '"1TiB"', 1024**4),
+        ("log_max_bytes", '"10m"', 10 * 1024 * 1024),
+        ("log_max_bytes", '"0MB"', 0),
+        ("disk_free_threshold_bytes", '"0B"', 0),
+    ],
+)
+def test_parses_global_byte_size_units_from_toml(
+    tmp_path: Path, field: str, raw_value: str, expected: int
+) -> None:
+    extra = "log_backup_count = 0\n" if field == "log_max_bytes" and expected == 0 else ""
+    cfg_path = _write_toml(tmp_path, f"[global]\n{field} = {raw_value}\n{extra}{_BASE_TABLE}")
+    cfg = TomlConfigLoader().load_app_config(cfg_path)
+    assert getattr(cfg, field) == expected
+
+
+@pytest.mark.parametrize(
+    ("field", "raw_value", "expected"),
+    [
+        ("fetch_size", '"10K"', 10_000),
+        ("batch_rows", '"0.5 k"', 500),
+        ("max_part_rows", '"1.5M"', 1_500_000),
+        ("max_chunks", '"1G"', 1_000_000_000),
+    ],
+)
+def test_parses_global_count_units_from_toml(
+    tmp_path: Path, field: str, raw_value: str, expected: int
+) -> None:
+    cfg_path = _write_toml(tmp_path, f"[global]\n{field} = {raw_value}\n{_BASE_TABLE}")
+    cfg = TomlConfigLoader().load_app_config(cfg_path)
+    assert getattr(cfg, field) == expected
+
+
+def test_parses_table_count_units_and_matches_integer_chunk_width(tmp_path: Path) -> None:
+    unit_cfg = TomlConfigLoader().load_app_config(
+        _write_toml(
+            tmp_path,
+            f'{_BASE_TABLE}mode = "chunked"\nsplit_key = "ID"\n'
+            'split_key_type = "int"\nchunk_width = "100K"\n'
+            'fetch_size = "5K"\nbatch_rows = "1.5M"\n',
+            name="unit.toml",
+        )
+    )
+    int_cfg = TomlConfigLoader().load_app_config(
+        _write_toml(
+            tmp_path,
+            f'{_BASE_TABLE}mode = "chunked"\nsplit_key = "ID"\n'
+            'split_key_type = "int"\nchunk_width = 100000\n'
+            'fetch_size = 5000\nbatch_rows = 1500000\n',
+            name="int.toml",
+        )
+    )
+    assert unit_cfg.tables[0] == int_cfg.tables[0]
+    assert unit_cfg.tables[0].chunk_width == 100_000
+    assert unit_cfg.tables[0].fetch_size == 5_000
+    assert unit_cfg.tables[0].batch_rows == 1_500_000
+
+
+@pytest.mark.parametrize(
+    ("toml_body", "expected_match"),
+    [
+        (f'[global]\nmax_batch_bytes = "0B"\n{_BASE_TABLE}', "max_batch_bytes must be a positive"),
+        (f'[global]\nmax_part_bytes = "0.5B"\n{_BASE_TABLE}', "max_part_bytes must be a positive"),
+        (f'[global]\nfetch_size = "0K"\n{_BASE_TABLE}', "fetch_size must be a positive integer"),
+        (f'[global]\nmax_part_rows = "0M"\n{_BASE_TABLE}', "max_part_rows must be a positive"),
+        (
+            f'{_BASE_TABLE}mode = "chunked"\nsplit_key = "ID"\n'
+            'split_key_type = "int"\nchunk_width = "0K"\n',
+            "chunk_width must be positive",
+        ),
+    ],
+)
+def test_rejects_zero_or_sub_unit_for_positive_fields(
+    tmp_path: Path, toml_body: str, expected_match: str
+) -> None:
+    cfg_path = _write_toml(tmp_path, toml_body)
+    with pytest.raises(ConfigurationError, match=expected_match):
+        TomlConfigLoader().load_app_config(cfg_path)
+
+
+@pytest.mark.parametrize(
+    ("toml_body", "expected_match"),
+    [
+        (f'[global]\nmax_part_bytes = ""\n{_BASE_TABLE}', r"invalid max_part_bytes ''"),
+        (f'[global]\nmax_part_bytes = "-10MB"\n{_BASE_TABLE}', r"invalid max_part_bytes '-10MB'"),
+        (f'[global]\nmax_part_bytes = "1024"\n{_BASE_TABLE}', r"invalid max_part_bytes '1024'"),
+        (f'[global]\nmax_part_bytes = ".5GB"\n{_BASE_TABLE}', r"invalid max_part_bytes '\.5GB'"),
+        (f'[global]\nmax_part_bytes = "1."\n{_BASE_TABLE}', r"invalid max_part_bytes '1\.'"),
+        (
+            f'[global]\nmax_part_bytes = "1.2.3M"\n{_BASE_TABLE}',
+            r"invalid max_part_bytes '1\.2\.3M'",
+        ),
+        (f'[global]\nmax_part_bytes = "10PB"\n{_BASE_TABLE}', r"invalid max_part_bytes '10PB'"),
+        (f'[global]\nmax_part_bytes = "10foo"\n{_BASE_TABLE}', r"invalid max_part_bytes '10foo'"),
+        (f'[global]\nfetch_size = "-1K"\n{_BASE_TABLE}', r"invalid fetch_size '-1K'"),
+        (f'[global]\nmax_part_rows = "10MB"\n{_BASE_TABLE}', r"invalid max_part_rows '10MB'"),
+        (f'[global]\nmax_chunks = "10T"\n{_BASE_TABLE}', r"invalid max_chunks '10T'"),
+        (f'{_BASE_TABLE}fetch_size = "10MB"\n', r"invalid fetch_size '10MB'"),
+    ],
+)
+def test_rejects_invalid_scaled_string_formats(
+    tmp_path: Path, toml_body: str, expected_match: str
+) -> None:
+    cfg_path = _write_toml(tmp_path, toml_body)
+    with pytest.raises(ConfigurationError, match=expected_match):
+        TomlConfigLoader().load_app_config(cfg_path)
+
+
+@pytest.mark.parametrize(
+    ("toml_body", "expected_match"),
+    [
+        (f"[global]\nmax_part_bytes = true\n{_BASE_TABLE}", "max_part_bytes must be an integer"),
+        (f"[global]\nmax_part_bytes = 10.5\n{_BASE_TABLE}", "max_part_bytes must be an integer"),
+        (f"[global]\nmax_part_bytes = [10]\n{_BASE_TABLE}", "max_part_bytes must be an integer"),
+        (f"[global]\ndisk_free_threshold_bytes = {{ a = 1 }}\n{_BASE_TABLE}", "must be an integer"),
+        (f"[global]\nfetch_size = true\n{_BASE_TABLE}", "fetch_size must be an integer"),
+        (f"[global]\nmax_part_rows = 1.5\n{_BASE_TABLE}", "max_part_rows must be an integer"),
+        (f"{_BASE_TABLE}batch_rows = [100]\n", "batch_rows must be an integer"),
+    ],
+)
+def test_rejects_non_integer_non_string_scaled_types(
+    tmp_path: Path, toml_body: str, expected_match: str
+) -> None:
+    cfg_path = _write_toml(tmp_path, toml_body)
+    with pytest.raises(ConfigurationError, match=expected_match):
+        TomlConfigLoader().load_app_config(cfg_path)

@@ -29,6 +29,8 @@ DEFAULT_BATCH_ROWS = 100_000
 DEFAULT_MAX_CHUNKS = 10_000
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 5.0
+DEFAULT_LOG_MAX_BYTES = 50 * 1024 * 1024
+DEFAULT_LOG_BACKUP_COUNT = 5
 _QUALIFIED_PARTS_COUNT = 2
 
 
@@ -391,6 +393,8 @@ class AppConfig:
     retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS
     log_level: LogLevel = "INFO"
     log_file: Path | None = None
+    log_max_bytes: int = DEFAULT_LOG_MAX_BYTES
+    log_backup_count: int = DEFAULT_LOG_BACKUP_COUNT
     tables: tuple[TableConfig, ...] = ()
 
     def __post_init__(self) -> None:
@@ -407,6 +411,12 @@ class AppConfig:
             raise ConfigurationError("retry_backoff_seconds must be non-negative")
         if self.log_level not in ("DEBUG", "INFO", "WARN", "ERROR"):
             raise ConfigurationError(f"unsupported log_level {self.log_level!r}")
+        _validate_non_negative_int(self.log_max_bytes, "log_max_bytes")
+        _validate_non_negative_int(self.log_backup_count, "log_backup_count")
+        if self.log_max_bytes > 0 and self.log_backup_count == 0:
+            raise ConfigurationError(
+                "log_backup_count must be at least 1 when log_max_bytes > 0"
+            )
         _validate_unique_tables(self.tables)
 
     def effective_fetch_size(self, table: TableConfig) -> int:

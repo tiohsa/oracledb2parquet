@@ -460,7 +460,11 @@ def _execute_cli(
     log_level = args.log_level or app_config.log_level
     secrets: list[str] = []
     active_logger[0] = configure_logging(
-        level=log_level, log_file=app_config.log_file, secrets=secrets
+        level=log_level,
+        log_file=app_config.log_file,
+        secrets=secrets,
+        max_bytes=app_config.log_max_bytes,
+        backup_count=app_config.log_backup_count,
     )
 
     if args.reset_table is not None:
@@ -474,7 +478,11 @@ def _execute_cli(
     ports = _resolve_ports(app_config, runtime, config_loader, secrets, logger=active_logger[0])
     if secrets:
         active_logger[0] = configure_logging(
-            level=log_level, log_file=app_config.log_file, secrets=secrets
+            level=log_level,
+            log_file=app_config.log_file,
+            secrets=secrets,
+            max_bytes=app_config.log_max_bytes,
+            backup_count=app_config.log_backup_count,
         )
     if args.validate:
         return _run_validate(app_config, tables, ports, active_logger[0])

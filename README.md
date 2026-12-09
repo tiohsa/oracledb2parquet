@@ -97,17 +97,19 @@ set +a
 output_dir = "/var/lib/oracle2parquet/output"
 state_db_path = "/var/lib/oracle2parquet/state.db"
 parallelism = 1
-fetch_size = 10000
-batch_rows = 100000
-max_batch_bytes = 67108864          # 64 MiB
-max_part_bytes = 209715200          # 200 MiB
-max_part_rows = 1000000
-disk_free_threshold_bytes = 53687091200  # 50 GiB
-max_chunks = 10000
+fetch_size = "10K"                   # 整数または件数文字列 ("10K", "1.5M", "1G")
+batch_rows = "100K"
+max_batch_bytes = "64MB"            # 整数またはサイズ文字列 ("64MB", "200MiB", "50GB", "1.5G")
+max_part_bytes = "200MB"
+max_part_rows = "1M"
+disk_free_threshold_bytes = "50GB"
+max_chunks = "10K"
 max_retries = 3
 retry_backoff_seconds = 5.0
 log_level = "INFO"
 # log_file = "/var/log/oracle2parquet/extract.log"
+# log_max_bytes = "50MB"
+# log_backup_count = 5
 
 [[tables]]
 owner = "APP"
@@ -138,17 +140,19 @@ batch_rows = 50000
 | `output_dir` | `/var/lib/oracle2parquet/output` | Parquet ファイルおよびマニフェストの出力ルート |
 | `state_db_path` | `/var/lib/oracle2parquet/state.db` | 進捗管理用 SQLite DB のパス（ローカルディスク推奨） |
 | `parallelism` | `1` | レンジチャンク並列実行数（`1`〜`4` の整数） |
-| `fetch_size` | `10000` | Oracle カーソルのフェッチ行数（正の整数 `>= 1`） |
-| `batch_rows` | `100000` | Arrow バッチあたりの最大行数（正の整数 `>= 1`、※予約設定: 現行は `fetch_size` 単位で直接ストリーミング書き出し） |
-| `max_batch_bytes` | `67108864` (64 MiB) | Arrow バッチあたりの最大バイト数（正の整数 `>= 1`、※予約設定: 現行のストリーミング書き出しでは未使用） |
-| `max_part_bytes` | `209715200` (200 MiB) | Parquet パートファイルのローテーションサイズ上限（正の整数 `>= 1`） |
-| `max_part_rows` | `1000000` | Parquet パートファイルあたりの最大行数（正の整数 `>= 1`） |
-| `disk_free_threshold_bytes` | `53687091200` (50 GiB) | ディスク空き容量ガードの閾値（バイト、非負整数 `>= 0`） |
-| `max_chunks` | `10000` | 1 テーブルあたりの最大許容チャンク数（正の整数 `>= 1`） |
+| `fetch_size` | `10000` | Oracle カーソルのフェッチ行数（正の整数または件数文字列 `K`/`M`/`G`、変換後 `>= 1`） |
+| `batch_rows` | `100000` | Arrow バッチあたりの最大行数（正の整数または件数文字列 `K`/`M`/`G`、変換後 `>= 1`、※予約設定: 現行は `fetch_size` 単位で直接ストリーミング書き出し） |
+| `max_batch_bytes` | `67108864` (64 MiB) | Arrow バッチあたりの最大バイト数（正の整数またはバイトサイズ文字列、変換後 `>= 1`、※予約設定: 現行のストリーミング書き出しでは未使用） |
+| `max_part_bytes` | `209715200` (200 MiB) | Parquet パートファイルのローテーションサイズ上限（正の整数またはバイトサイズ文字列、変換後 `>= 1`） |
+| `max_part_rows` | `1000000` | Parquet パートファイルあたりの最大行数（正の整数または件数文字列 `K`/`M`/`G`、変換後 `>= 1`） |
+| `disk_free_threshold_bytes` | `53687091200` (50 GiB) | ディスク空き容量ガードの閾値（非負整数またはバイトサイズ文字列、変換後 `>= 0`） |
+| `max_chunks` | `10000` | 1 テーブルあたりの最大許容チャンク数（正の整数または件数文字列 `K`/`M`/`G`、変換後 `>= 1`） |
 | `max_retries` | `3` | 一時的 DB/ネットワークエラー時のリトライ回数（非負整数 `>= 0`） |
 | `retry_backoff_seconds` | `5.0` | リトライ間隔の基本秒数（非負数値 `>= 0.0`） |
 | `log_level` | `"INFO"` | ログレベル（`DEBUG` / `INFO` / `WARN` / `ERROR`、大文字小文字不問） |
 | `log_file` | なし（標準出力のみ） | ログ出力先ファイルパス文字列（任意） |
+| `log_max_bytes` | `52428800` (50 MiB) | ログファイルのローテーションサイズ上限（非負整数またはバイトサイズ文字列、変換後 `>= 0`、`0` 指定で無効） |
+| `log_backup_count` | `5` | ログファイル保持世代数（`log_max_bytes > 0` 時は `1` 以上必須） |
 
 #### `[[tables]]` セクション項目一覧
 
@@ -161,18 +165,25 @@ batch_rows = 50000
 | `mode` | — | `"full"` | 抽出モード（`"full"` または `"chunked"`） |
 | `split_key` | 条件付 | なし | `mode = "chunked"` 時の分割キー列名（`"COL"` または主テーブルエイリアス修飾 `"ALIAS.COL"`） |
 | `split_key_type` | 条件付 | なし | 分割キー型（`"int"` または `"datetime"`） |
-| `chunk_width` | 条件付 | なし | チャンク幅（`int`: 正の整数、`datetime`: `^\d+[dhms]$` 形式の期間文字列または正の整数秒） |
+| `chunk_width` | 条件付 | なし | チャンク幅（`int`: 正の整数または件数文字列 `K`/`M`/`G`、`datetime`: `^\d+[dhms]$` 形式の期間文字列または正の整数秒） |
 | `range_start` | — | なし | `mode = "chunked"` 時の抽出下限（閉区間・片側指定可。`int`: 整数、`datetime`: naive な ISO-8601 文字列または TOML 日付/日時） |
 | `range_end` | — | なし | `mode = "chunked"` 時の抽出上限（閉区間・片側指定可。書式は `range_start` と同一） |
 | `include_null_chunk` | — | `false` | `split_key IS NULL` 専用チャンクを生成するか（`mode = "chunked"` 専用） |
 | `verify_count` | — | `false` | テーブル完了時に `SELECT COUNT(*)` 突合を行うか |
-| `fetch_size` | — | `[global]` 継承 | テーブル単位のフェッチ行数上書き（正の整数 `>= 1`） |
-| `batch_rows` | — | `[global]` 継承 | テーブル単位の Arrow バッチ行数上書き（正の整数 `>= 1`、※予約設定） |
+| `fetch_size` | — | `[global]` 継承 | テーブル単位のフェッチ行数上書き（正の整数または件数文字列 `K`/`M`/`G`、変換後 `>= 1`） |
+| `batch_rows` | — | `[global]` 継承 | テーブル単位の Arrow バッチ行数上書き（正の整数または件数文字列 `K`/`M`/`G`、変換後 `>= 1`、※予約設定） |
 | `columns` | — | なし（主テーブル全列） | 抽出対象列リスト（`"COL"` / `"ALIAS.COL"` または `{ source = "...", alias = "..." }`） |
 | `joins` | — | なし | 構造化結合定義リスト（`type`, `owner`, `table_name`, `alias`, `on`） |
 
 #### 書式・制約の詳細
 
+- **バイトサイズ文字列（`max_batch_bytes`, `max_part_bytes`, `disk_free_threshold_bytes`, `log_max_bytes`）**:
+  - 通常の整数（バイト）に加え、`^\d+(?:\.\d+)?\s*(b|k|kb|kib|m|mb|mib|g|gb|gib|t|tb|tib)$` に一致する文字列を指定できます（大文字小文字不問、数値と単位間の任意空白可、小数対応・`Decimal` 演算の整数切り捨て）。
+  - 係数は **1024 進数**です: `B = 1`, `K/KB/KiB = 1024`, `M/MB/MiB = 1024^2`, `G/GB/GiB = 1024^3`, `T/TB/TiB = 1024^4`（例: `"10MB"`, `"1.5G"`, `"50 GiB"`）。
+  - `max_batch_bytes` と `max_part_bytes` は変換後 `>= 1` 必須、`disk_free_threshold_bytes` と `log_max_bytes` は変換後 `>= 0` を許容します（`"0B"` 等可）。
+- **行数・件数文字列（`[global]` の `fetch_size`, `batch_rows`, `max_part_rows`, `max_chunks` および `[[tables]]` の `fetch_size`, `batch_rows`, `int` 型 `chunk_width`）**:
+  - 通常の整数に加え、`^\d+(?:\.\d+)?\s*(k|m|g)$` に一致する文字列を指定できます（大文字小文字不問、数値と単位間の任意空白可、小数対応・`Decimal` 演算の整数切り捨て）。
+  - 係数は **1000 進数**です: `K = 1,000`, `M = 1,000,000`, `G = 1,000,000,000`（例: `"10K"`, `"1.5M"`, `"0.5 k"`）。すべて変換後 `>= 1` 必須です。
 - **`range_start` / `range_end`（`mode = "chunked"` 専用）**:
   - 閉区間（`range_start <= split_key <= range_end`）として評価されます。片側のみの指定（`range_start` のみ、または `range_end` のみ）および `range_start == range_end` も有効です（`range_start > range_end` や `mode = "full"` での指定は設定エラー・終了コード `1`）。
   - **`split_key_type = "int"` の場合**: 整数（真偽値・文字列は不可）。例: `range_start = 1000`、`range_end = 50000`。
@@ -182,7 +193,7 @@ batch_rows = 50000
     - **タイムゾーン不可**: `Z` や `+09:00` 等のタイムゾーン付き日時は拒否され、設定エラー（終了コード `1`）となります。
     - **日付のみの扱い**: `"2026-11-21"` や `2026-11-21` のように時刻を省略した場合は `00:00:00` として解釈されます。その日の末尾まで含める場合は `"2026-11-21T23:59:59"`（必要に応じて `.999999`）のように時刻を明示してください。
 - **`chunk_width`（`mode = "chunked"` 時必須）**:
-  - **`split_key_type = "int"` の場合**: 正の整数（`> 0`）。例: `chunk_width = 10000`。
+  - **`split_key_type = "int"` の場合**: 正の整数（`> 0`）または件数文字列 `K`/`M`/`G`（変換後 `> 0`）。例: `chunk_width = 10000` または `chunk_width = "100K"`。
   - **`split_key_type = "datetime"` の場合**: 正規表現 `^\d+[dhms]$` に一致する期間文字列（大文字小文字不問。単位は `d`=日, `h`=時, `m`=分, `s`=秒、正の期間。例: `"1d"`, `"6h"`, `"30m"`, `"60s"`）、または正の整数秒（`> 0`、例: `86400`）。
 - **`columns` / `joins` / `alias`（列選択・構造化結合）**:
   - **`alias`**: 主テーブルのエイリアスを指定します（省略時は大文字正規化した `table_name`）。結合先テーブルの `alias` との重複は不可です。

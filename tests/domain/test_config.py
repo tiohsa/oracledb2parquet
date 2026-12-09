@@ -455,3 +455,30 @@ def test_table_config_rejects_bad_columns_and_qualified_split_key() -> None:
             owner="app", table_name="orders", alias="o", mode="chunked",
             split_key="c.id", split_key_type="int", chunk_width=10,
         )
+
+
+def test_app_config_defaults_and_disabled_log_rotation() -> None:
+    default_cfg = AppConfig()
+    disabled_cfg = AppConfig(log_max_bytes=0, log_backup_count=0)
+
+    assert default_cfg.log_max_bytes == 52_428_800
+    assert default_cfg.log_backup_count == 5
+    assert disabled_cfg.log_max_bytes == 0
+    assert disabled_cfg.log_backup_count == 0
+
+
+@pytest.mark.parametrize(
+    ("log_max_bytes", "log_backup_count", "expected_match"),
+    [
+        (-1, 5, "log_max_bytes must be non-negative"),
+        (True, 5, "log_max_bytes must be non-negative"),
+        (52_428_800, -1, "log_backup_count must be non-negative"),
+        (52_428_800, False, "log_backup_count must be non-negative"),
+        (1024, 0, "log_backup_count must be at least 1 when log_max_bytes > 0"),
+    ],
+)
+def test_app_config_rejects_invalid_log_rotation_settings(
+    log_max_bytes: int, log_backup_count: int, expected_match: str
+) -> None:
+    with pytest.raises(ConfigurationError, match=expected_match):
+        AppConfig(log_max_bytes=log_max_bytes, log_backup_count=log_backup_count)
