@@ -212,6 +212,8 @@ def test_planning_accepts_compatible_split_key_types(
     ("column", "split_key_type", "expected_logical_type"),
     [
         (ColumnSpec("k", "NUMBER", 12, 2), "int", "decimal128(12, 2)"),
+        (ColumnSpec("k", "FLOAT", 126, None), "int", "float64"),
+        (ColumnSpec("k", "FLOAT", 126, None), "datetime", "float64"),
         (ColumnSpec("k", "DATE"), "int", "timestamp[us]"),
         (ColumnSpec("k", "TIMESTAMP(6)"), "int", "timestamp[us]"),
         (ColumnSpec("k", "NUMBER", 18, 0), "datetime", "int64"),

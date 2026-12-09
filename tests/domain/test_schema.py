@@ -26,6 +26,10 @@ from oracle2parquet.domain.schema import (
         (ColumnSpec("dec19", "NUMBER", 19, 1), ArrowColumnType("decimal128", 19, 1)),
         (ColumnSpec("amount", "NUMBER", 12, 2), ArrowColumnType("decimal128", 12, 2)),
         (ColumnSpec("ratio", "NUMBER", 38, 38), ArrowColumnType("decimal128", 38, 38)),
+        (ColumnSpec("f_bare", "FLOAT"), ArrowColumnType("float64")),
+        (ColumnSpec("f_min", "FLOAT", 1, None), ArrowColumnType("float64")),
+        (ColumnSpec("f_real", "FLOAT", 63, None), ArrowColumnType("float64")),
+        (ColumnSpec("f_max", "FLOAT", 126, None), ArrowColumnType("float64")),
         (ColumnSpec("dt", "DATE"), ArrowColumnType("timestamp_us")),
         (ColumnSpec("ts0", "TIMESTAMP(0)"), ArrowColumnType("timestamp_us")),
         (ColumnSpec("ts1", "TIMESTAMP(1)"), ArrowColumnType("timestamp_us")),
@@ -74,7 +78,9 @@ def test_maps_all_allowed_oracle_types_deterministically(
         ),
         (ColumnSpec("c14", "BINARY_FLOAT"), "unsupported Oracle type 'BINARY_FLOAT'"),
         (ColumnSpec("c15", "BINARY_DOUBLE"), "unsupported Oracle type 'BINARY_DOUBLE'"),
-        (ColumnSpec("c16", "FLOAT"), "unsupported Oracle type 'FLOAT'"),
+        (ColumnSpec("c16a", "FLOAT", 0, None), "unsupported FLOAT precision 0"),
+        (ColumnSpec("c16b", "FLOAT", 127, None), "unsupported FLOAT precision 127"),
+        (ColumnSpec("c16c", "FLOAT", 63, 2), "unsupported FLOAT scale 2"),
         (ColumnSpec("c17", "RAW"), "unsupported Oracle type 'RAW'"),
         (ColumnSpec("c18", "LONG"), "unsupported Oracle type 'LONG'"),
         (ColumnSpec("c18b", "LONG RAW"), "unsupported Oracle type 'LONG RAW'"),
@@ -133,6 +139,7 @@ def test_column_spec_rejects_forbidden_characters_in_name(bad_name: str) -> None
 
 def test_arrow_column_type_logical_name() -> None:
     assert ArrowColumnType("int64").logical_name == "int64"
+    assert ArrowColumnType("float64").logical_name == "float64"
     assert ArrowColumnType("decimal128", 12, 2).logical_name == "decimal128(12, 2)"
     assert ArrowColumnType("timestamp_us").logical_name == "timestamp[us]"
     assert ArrowColumnType("string").logical_name == "string"

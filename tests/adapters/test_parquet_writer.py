@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -250,3 +252,32 @@ def test_aborts_open_writer_when_disk_guard_triggers_mid_write(tmp_path: Path) -
     table_dir = tmp_path / "APP.ORDERS"
     assert list(table_dir.glob("*.parquet")) == []
     assert list(table_dir.glob("*.parquet.tmp")) == []
+
+
+def test_writes_float64_including_null_and_special_ieee754_values(tmp_path: Path) -> None:
+    schema = (("VAL", ArrowColumnType(kind="float64")),)
+    req = ChunkWriteRequest(
+        table=TableIdentifier("APP", "FLOATS"),
+        chunk=ChunkSpec("full", "full", None, None, True),
+        schema=schema,
+        output_dir=tmp_path,
+        max_part_rows=10,
+        max_part_bytes=10_000_000,
+    )
+    rows: list[list[object]] = [
+        [1.5],
+        [-0.25],
+        [None],
+        [float("nan")],
+        [float("inf")],
+        [float("-inf")],
+    ]
+
+    result = PyArrowParquetWriter().write_chunk(req, iter([rows]))
+    table = pq.read_table(tmp_path / "APP.FLOATS" / result.files[0].file_name)
+    values = table.to_pydict()["VAL"]
+
+    assert table.schema.field("VAL").type == pa.float64()
+    assert values[:3] == [1.5, -0.25, None]
+    assert math.isnan(values[3])
+    assert values[4:] == [float("inf"), float("-inf")]

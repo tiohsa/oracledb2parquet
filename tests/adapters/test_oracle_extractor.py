@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -254,6 +255,12 @@ def test_build_chunk_query_rejects_empty_columns_and_invalid_split_key() -> None
         (Decimal(INT64_MAX), ArrowColumnType("int64"), INT64_MAX),
         (Decimal("12.34"), ArrowColumnType("decimal128", 5, 2), Decimal("12.34")),
         (42, ArrowColumnType("decimal128", 5, 2), Decimal(42)),
+        (Decimal("3.14159265358979323846"), ArrowColumnType("float64"), 3.141592653589793),
+        (Decimal("-0.0"), ArrowColumnType("float64"), -0.0),
+        (Decimal("1.5E+20"), ArrowColumnType("float64"), 1.5e20),
+        (42, ArrowColumnType("float64"), 42.0),
+        (1.25, ArrowColumnType("float64"), 1.25),
+        (None, ArrowColumnType("float64"), None),
         (date(2026, 1, 1), ArrowColumnType("timestamp_us"), datetime(2026, 1, 1, 0, 0, 0)),
         (datetime(1, 1, 1), ArrowColumnType("timestamp_us"), datetime(1, 1, 1)),
         (
@@ -278,6 +285,10 @@ def test_convert_cell_value_accepts_valid_boundary_values(
         (Decimal("1000.00"), ArrowColumnType("decimal128", 5, 2), r"decimal128\(5, 2\) overflow"),
         (Decimal("1.234"), ArrowColumnType("decimal128", 5, 2), "decimal128 scale overflow"),
         (Decimal(INT64_MIN - 1), ArrowColumnType("int64"), "int64 overflow"),
+        (True, ArrowColumnType("float64"), "bool not allowed"),
+        (False, ArrowColumnType("float64"), "bool not allowed"),
+        ("1.5", ArrowColumnType("float64"), "unexpected value type str for float64"),
+        (10**400, ArrowColumnType("float64"), "float64 overflow"),
         ("\ud800", ArrowColumnType("string"), "invalid UTF-8 string value"),
     ],
 )
@@ -286,6 +297,32 @@ def test_convert_cell_value_rejects_invalid_decimal_int64_and_utf8(
 ) -> None:
     with pytest.raises(PermanentOracleError, match=expected_match):
         convert_cell_value(value, col_type, "COL")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_kind"),
+    [
+        (Decimal("NaN"), "nan"),
+        (Decimal("sNaN"), "nan"),
+        (float("nan"), "nan"),
+        (Decimal("Infinity"), "pos_inf"),
+        (float("inf"), "pos_inf"),
+        (Decimal("-Infinity"), "neg_inf"),
+        (float("-inf"), "neg_inf"),
+    ],
+)
+def test_convert_cell_value_preserves_special_float64_values(
+    value: object, expected_kind: str
+) -> None:
+    converted = convert_cell_value(value, ArrowColumnType("float64"), "SCORE")
+
+    assert isinstance(converted, float)
+    if expected_kind == "nan":
+        assert math.isnan(converted)
+    elif expected_kind == "pos_inf":
+        assert converted == float("inf")
+    else:
+        assert converted == float("-inf")
 
 
 @pytest.mark.parametrize(

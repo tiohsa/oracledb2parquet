@@ -38,6 +38,8 @@ class _StagedPart:
 def _to_pyarrow_type(col_type: ArrowColumnType) -> pa.DataType:
     if col_type.kind == "int64":
         return pa.int64()
+    if col_type.kind == "float64":
+        return pa.float64()
     if col_type.kind == "decimal128":
         if col_type.precision is None or col_type.scale is None:
             raise ValueError("decimal128 requires explicit precision and scale")

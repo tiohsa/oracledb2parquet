@@ -10,6 +10,7 @@ from oracle2parquet.domain.errors import InvalidTableNameError, UnsupportedOracl
 
 INT64_MAX_PRECISION = 18
 DECIMAL128_MAX_PRECISION = 38
+FLOAT_MAX_PRECISION = 126
 MAX_SUPPORTED_TIMESTAMP_SCALE = 6
 
 _QUALIFIED_PARTS_COUNT = 2
@@ -17,7 +18,7 @@ _TIMESTAMP_RE = re.compile(r"^TIMESTAMP(?:\((\d+)\))?$")
 _STRING_ORACLE_TYPES: frozenset[str] = frozenset({"VARCHAR2", "CHAR", "NVARCHAR2", "NCHAR"})
 _FORBIDDEN_IDENTIFIER_CHARS = frozenset({".", '"', "\x00", "\n", "\r", ";"})
 
-ArrowTypeKind = Literal["int64", "decimal128", "timestamp_us", "string"]
+ArrowTypeKind = Literal["int64", "float64", "decimal128", "timestamp_us", "string"]
 
 
 def validate_sql_identifier(raw: str, label: str) -> str:
@@ -141,12 +142,29 @@ def _map_number_column(column: ColumnSpec) -> ArrowColumnType:
     return ArrowColumnType(kind="decimal128", precision=precision, scale=scale)
 
 
+def _map_float_column(column: ColumnSpec) -> ArrowColumnType:
+    if column.scale is not None:
+        raise UnsupportedOracleTypeError(
+            f"unsupported FLOAT scale {column.scale} on column {column.name!r}"
+        )
+    if column.precision is not None and (
+        column.precision < 1 or column.precision > FLOAT_MAX_PRECISION
+    ):
+        raise UnsupportedOracleTypeError(
+            f"unsupported FLOAT precision {column.precision} on column {column.name!r}"
+        )
+    return ArrowColumnType(kind="float64")
+
+
 def map_oracle_column_type(column: ColumnSpec) -> ArrowColumnType:
     """Map an Oracle ColumnSpec to a deterministic ArrowColumnType per SPEC.md 6.3."""
     dtype = column.data_type
 
     if dtype == "NUMBER":
         return _map_number_column(column)
+
+    if dtype == "FLOAT":
+        return _map_float_column(column)
 
     if dtype == "DATE":
         return ArrowColumnType(kind="timestamp_us")

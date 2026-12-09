@@ -37,7 +37,7 @@
 
 - Snowflake ステージへのファイルアップロード、および `COPY INTO` / Snowpipe による Snowflake へのデータロード
 - 継続的な変更データキャプチャ（CDC）および稼働中テーブルに対するリアルタイム差分同期
-- `LOB` 型（`CLOB`、`BLOB`、`NCLOB`、`BFILE` 等）、精度・スケールともに未指定の `NUMBER`、`s < 0` または `s > p` の `NUMBER(p, s)`、`TIMESTAMP(7..9)`、タイムゾーン付き日時型、`BINARY_FLOAT` / `BINARY_DOUBLE` / `FLOAT` / `RAW` / `LONG` / `INTERVAL`、およびオブジェクト型・空間型等の未対応データ型（抽出対象カラムに含まれた場合は事前検証で明示的エラーとする）
+- `LOB` 型（`CLOB`、`BLOB`、`NCLOB`、`BFILE` 等）、精度・スケールともに未指定の `NUMBER`、`s < 0` または `s > p` の `NUMBER(p, s)`、`TIMESTAMP(7..9)`、タイムゾーン付き日時型、`BINARY_FLOAT` / `BINARY_DOUBLE` / `RAW` / `LONG` / `INTERVAL`、およびオブジェクト型・空間型等の未対応データ型（抽出対象カラムに含まれた場合は事前検証で明示的エラーとする）
 - Oracle パーティション単位分割および `ROWID` 範囲分割（Oracle SE2 環境であり設定された分割キー列にインデックスが存在する前提のため対象外）
 - Oracle 側および Snowflake 側の DDL 自動生成・スキーマ移行
 - Snowflake ロード後のデータ突合・BI 検証の自動実行
@@ -169,7 +169,7 @@
 
 ### 6.3 データ型マッピング（決定論的許可リストルール）
 
-- **事前スキーマ検証**: 抽出開始前に主テーブルおよび `joins` 先テーブルについて `ALL_TAB_COLUMNS` を必ず `OWNER = :owner AND TABLE_NAME = :table_name` で検索し、抽出対象列（`columns` 指定時は指定列のみ、未指定時は主テーブル全列）および `joins` の結合キー・`split_key` について許可リスト外・未存在の列を検証する。許可リスト外の未対応型（`LOB` 型、精度・スケールともに未指定の `NUMBER`、精度またはスケールが `None` の非 `(*, 0)` `NUMBER`、`s < 0` または `s > p` の `NUMBER(p, s)`、`TIMESTAMP(7..9)`、タイムゾーン付き日時型、`BINARY_FLOAT` / `BINARY_DOUBLE` / `FLOAT` / `RAW` / `LONG` / `INTERVAL`、オブジェクト型・空間型等）が対象カラムに含まれる場合は明示的エラー（`UnsupportedOracleTypeError`、終了コード `1`）で停止すること（`columns` で除外された非抽出列に未対応型が含まれる場合はエラーとしない）。
+- **事前スキーマ検証**: 抽出開始前に主テーブルおよび `joins` 先テーブルについて `ALL_TAB_COLUMNS` を必ず `OWNER = :owner AND TABLE_NAME = :table_name` で検索し、抽出対象列（`columns` 指定時は指定列のみ、未指定時は主テーブル全列）および `joins` の結合キー・`split_key` について許可リスト外・未存在の列を検証する。許可リスト外の未対応型（`LOB` 型、精度・スケールともに未指定の `NUMBER`、精度またはスケールが `None` の非 `(*, 0)` `NUMBER`、`s < 0` または `s > p` の `NUMBER(p, s)`、`TIMESTAMP(7..9)`、タイムゾーン付き日時型、`BINARY_FLOAT` / `BINARY_DOUBLE` / `RAW` / `LONG` / `INTERVAL`、オブジェクト型・空間型等）が対象カラムに含まれる場合は明示的エラー（`UnsupportedOracleTypeError`、終了コード `1`）で停止すること（`columns` で除外された非抽出列に未対応型が含まれる場合はエラーとしない）。
 - **厳密数値取得ルール**: `NUMBER` 型は IEEE 754 `float` を経由せず、10 進数精度を保持したまま取得すること。`int64` マッピング対象（`NUMBER(p, 0)`, `1 <= p <= 18`）は Arrow 構築前に明示的に整数型へ変換する。
 - **許可リスト・マッピング定義**:
 
@@ -179,11 +179,12 @@
 | `NUMBER(p, 0)`（`19 <= p <= 38`） | `decimal128(p, 0)` | `float` 経由禁止 |
 | `NUMBER(*, 0)`（`precision=None` かつ `scale=0`） | `decimal128(38, 0)` | Oracle の `INT` / `INTEGER` / `SMALLINT` DDL 相当 |
 | `NUMBER(p, s)`（`1 <= s <= p <= 38`） | `decimal128(p, s)` | `s < 0`・`s > p`・`p > 38`・精度／スケール未指定（`(*, 0)` 除く）は `UnsupportedOracleTypeError` |
+| `FLOAT` / `FLOAT(p)`（`ALL_TAB_COLUMNS.DATA_TYPE = 'FLOAT'`、`1 <= precision <= 126` または `precision = None`、`scale = None`。`REAL` / `DOUBLE PRECISION` を含む） | `float64`（Parquet `DOUBLE`） | IEEE 754 `float64` 変換時の丸めを許容し、`NaN` / `±Infinity` もそのまま出力する。`precision < 1`・`precision > 126`・`scale != None` は `UnsupportedOracleTypeError` |
 | `DATE` / `TIMESTAMP` / `TIMESTAMP(0..6)`（タイムゾーンなし） | `timestamp[us]` | マイクロ秒精度・naive。時刻成分を保持。紀元前日付（`< 0001-01-01`）および tz-aware 値は `PermanentOracleError`、`TIMESTAMP(7..9)` は `UnsupportedOracleTypeError` |
 | `VARCHAR2` / `CHAR` / `NVARCHAR2` / `NCHAR` | UTF-8 `string` | 不正文字バイト列（`UnicodeDecodeError`）は暗黙置換せず明示的エラー |
 | Oracle `NULL`（空文字 `''` を含む） | Parquet `null` | — |
 
-- すべての変換において桁あふれや意図しない丸めは暗黙的に処理せず、明示的エラー（終了コード `1`）とする。
+- `NUMBER`・`DATE`・`TIMESTAMP`・文字列の変換において桁あふれや意図しない丸めは暗黙的に処理せず、明示的エラー（終了コード `1`）とする（`FLOAT` の IEEE 754 `float64` への丸めを除く）。
 
 ### 6.4 アトミック出力・ファイルローテーション・ディスク空き容量ガード
 

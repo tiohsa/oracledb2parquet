@@ -261,6 +261,27 @@ def _convert_int64(value: object, col_name: str) -> int:
     return int_val
 
 
+def _convert_float64(value: object, col_name: str) -> float:
+    if isinstance(value, bool):
+        raise PermanentOracleError(
+            f"column {col_name!r}: bool not allowed for float64 conversion"
+        )
+    if isinstance(value, float):
+        return value
+    if isinstance(value, (Decimal, int)):
+        if isinstance(value, Decimal) and value.is_nan():
+            return float("nan")
+        try:
+            return float(value)
+        except OverflowError as exc:
+            raise PermanentOracleError(
+                f"column {col_name!r}: float64 overflow for value {value}"
+            ) from exc
+    raise PermanentOracleError(
+        f"column {col_name!r}: unexpected value type {type(value).__name__} for float64"
+    )
+
+
 def _convert_decimal128(value: object, col_type: ArrowColumnType, col_name: str) -> Decimal:
     if isinstance(value, (bool, float)):
         raise PermanentOracleError(
@@ -334,6 +355,8 @@ def convert_cell_value(value: object, col_type: ArrowColumnType, col_name: str) 
         return None
     if col_type.kind == "int64":
         return _convert_int64(value, col_name)
+    if col_type.kind == "float64":
+        return _convert_float64(value, col_name)
     if col_type.kind == "decimal128":
         return _convert_decimal128(value, col_type, col_name)
     if col_type.kind == "timestamp_us":
