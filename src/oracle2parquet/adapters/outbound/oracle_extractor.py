@@ -534,6 +534,17 @@ class OracleThinAdapter:
                 self._log_sql(sql, binds, time.monotonic() - started)
             return tuple(_row_to_column_spec(row) for row in rows)
 
+    def _fetch_scalar_boundary(
+        self, cursor: Any, sql: str, binds: dict[str, object]
+    ) -> object | None:
+        started = time.monotonic()
+        try:
+            cursor.execute(sql, binds)
+            row = cursor.fetchone()
+        finally:
+            self._log_sql(sql, binds, time.monotonic() - started)
+        return None if row is None else row[0]
+
     def get_min_max(
         self,
         table: TableIdentifier,
@@ -542,25 +553,25 @@ class OracleThinAdapter:
         range_start: BoundaryValue | None = None,
         range_end: BoundaryValue | None = None,
     ) -> tuple[BoundaryValue | None, BoundaryValue | None]:
-        """Query MIN and MAX of a validated split key column."""
+        """Query MIN and MAX of a validated split key column as separate SELECT statements."""
         opts = self._table_query_options(table)
         escaped_key = _escape_split_key(split_key, table, opts.table_alias, opts.joins)
         where_clause, binds = _build_range_where_clause(escaped_key, range_start, range_end)
         from_clause = _build_from_clause(table, opts.table_alias, opts.joins)
-        sql = _build_select_sql(
-            f"MIN({escaped_key}), MAX({escaped_key})", from_clause, where_clause
-        )
+        min_sql = _build_select_sql(f"MIN({escaped_key})", from_clause, where_clause)
+        max_sql = _build_select_sql(f"MAX({escaped_key})", from_clause, where_clause)
         with self._managed_connection() as conn, conn.cursor() as cursor:
             cursor.outputtypehandler = _decimal_output_type_handler
-            started = time.monotonic()
-            try:
-                cursor.execute(sql, binds)
-                row = cursor.fetchone()
-            finally:
-                self._log_sql(sql, binds, time.monotonic() - started)
-        if row is None or (row[0] is None and row[1] is None):
-            return (None, None)
-        return (self._normalize_boundary(row[0]), self._normalize_boundary(row[1]))
+            raw_min = self._fetch_scalar_boundary(cursor, min_sql, binds)
+            if raw_min is None:
+                return (None, None)
+            raw_max = self._fetch_scalar_boundary(cursor, max_sql, binds)
+        if raw_max is None:
+            raise PermanentOracleError(
+                f"MAX({split_key}) returned NULL after non-NULL MIN for "
+                f"{table.owner}.{table.table_name}"
+            )
+        return (self._normalize_boundary(raw_min), self._normalize_boundary(raw_max))
 
     def read_chunk(
         self,

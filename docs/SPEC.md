@@ -156,7 +156,7 @@
   - **非分割モード（`full`）**: 小規模〜中規模テーブル（マスタ等）向け。分割条件なしで抽出する（サイズ／行数超過時はファイルローテーションを適用）。`range_start` / `range_end` はサポートしない（指定時は設定検証エラー・終了コード `1`）。
   - **チャンク分割モード（`chunked`）**: 大規模テーブル向け。テーブルごとに設定指定した分割キー列名（例: 登録日時列、整数連番列）と型（`datetime` / `int`）・チャンク幅に基づき分割する。
 - **チャンク計画と永続化**:
-  - 全体の抽出範囲（`start`, `end`）は初回計画時に Oracle の `MIN(col)` / `MAX(col)` から算出し、生成したチャンク一覧と初期 `MIN`/`MAX` 値を SQLite に永続化する。Resume 時は再計算せず永続化済み計画をそのまま再利用する（`range_start` / `range_end` 未指定時は全範囲 `[MIN, MAX]` を対象とする）。`joins` が指定されている場合、初回・完了時 `MIN`/`MAX` および `--verify-count` の `COUNT(*)` も同一 `FROM ... JOIN ...` 条件で評価する。
+  - 全体の抽出範囲（`start`, `end`）は初回計画時に Oracle の `MIN(col)` / `MAX(col)` から算出し、生成したチャンク一覧と初期 `MIN`/`MAX` 値を SQLite に永続化する。Oracle 19c で単一 `SELECT MIN(col), MAX(col)` が `INDEX FULL SCAN (MIN/MAX)` を利用できず低速化するのを避けるため、`MIN(col)` と `MAX(col)` は単一コネクション上で別々の `SELECT` 文として実行する（初回計画時および完了時の整合性検証の双方に適用し、`MIN(col)` が `NULL` を返した場合は `MAX(col)` をスキップして `(None, None)` とする）。Resume 時は再計算せず永続化済み計画をそのまま再利用する（`range_start` / `range_end` 未指定時は全範囲 `[MIN, MAX]` を対象とする）。`joins` が指定されている場合、初回・完了時 `MIN`/`MAX` および `--verify-count` の `COUNT(*)` も同一 `FROM ... JOIN ...` 条件で評価する。
   - **任意の抽出範囲指定（`chunked` モード専用）**: TOML `[[tables]]` にて任意の `range_start` / `range_end` を指定できる。
     - 閉区間セマンティクス（`range_start <= col <= range_end`）とし、片側のみの指定（`range_start` のみ、または `range_end` のみ）および `range_start == range_end` を許可する（`range_start > range_end` は検証エラー・終了コード `1`）。指定時は当該範囲フィルタを適用した状態で初回 `MIN(col)` / `MAX(col)` 取得およびチャンク計画を行う。
     - 分割キー型が `datetime` の場合、`range_start` / `range_end` には日付（date）または日時（datetime）を指定できる。日付のみのリテラルは `00:00:00` として正規化されるため、日末まで含める場合は `2026-01-01T23:59:59` のように時刻を明示する。タイムゾーン付き日時（tz-aware）は拒否し、設定検証エラー（終了コード `1`）とする。

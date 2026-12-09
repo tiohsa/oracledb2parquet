@@ -188,22 +188,77 @@ def test_oracle_adapter_cancels_active_connection_via_stop_coordinator() -> None
 def test_oracle_adapter_get_min_max_applies_optional_range_bounds() -> None:
     creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
     table = TableIdentifier("APP", "ORDERS")
-    c_both = _FakeCursor([[(Decimal("10"), Decimal("50"))]])
-    c_one = _FakeCursor([[(Decimal("10"), Decimal("99"))]])
-    c_none = _FakeCursor([[(Decimal("1"), Decimal("99"))]])
+    c_both = _FakeCursor([[(Decimal("10"),)], [(Decimal("50"),)]])
+    c_one = _FakeCursor([[(Decimal("10"),)], [(Decimal("99"),)]])
+    c_none = _FakeCursor([[(Decimal("1"),)], [(Decimal("99"),)]])
     conns = [_FakeConnection(c_both), _FakeConnection(c_one), _FakeConnection(c_none)]
     adapter = OracleThinAdapter(creds, connection_factory=lambda: conns.pop(0))
 
-    assert adapter.get_min_max(table, "id", range_start=10, range_end=50) == (10, 50)
-    assert c_both.executed[0] == (
-        'SELECT MIN("ID"), MAX("ID") FROM "APP"."ORDERS" '
-        'WHERE "ID" >= :range_start AND "ID" <= :range_end',
-        {"range_start": 10, "range_end": 50},
-    )
-    adapter.get_min_max(table, "id", range_start=10)
-    assert c_one.executed[0][1] == {"range_start": 10}
-    adapter.get_min_max(table, "id")
-    assert c_none.executed[0] == ('SELECT MIN("ID"), MAX("ID") FROM "APP"."ORDERS"', {})
+    r_both = adapter.get_min_max(table, "id", range_start=10, range_end=50)
+    r_one = adapter.get_min_max(table, "id", range_start=10)
+    r_none = adapter.get_min_max(table, "id")
+
+    assert (r_both, r_one, r_none) == ((10, 50), (10, 99), (1, 99))
+    assert c_both.executed == [
+        (
+            'SELECT MIN("ID") FROM "APP"."ORDERS" '
+            'WHERE "ID" >= :range_start AND "ID" <= :range_end',
+            {"range_start": 10, "range_end": 50},
+        ),
+        (
+            'SELECT MAX("ID") FROM "APP"."ORDERS" '
+            'WHERE "ID" >= :range_start AND "ID" <= :range_end',
+            {"range_start": 10, "range_end": 50},
+        ),
+    ]
+    assert [binds for _, binds in c_one.executed] == [{"range_start": 10}, {"range_start": 10}]
+    assert c_none.executed == [
+        ('SELECT MIN("ID") FROM "APP"."ORDERS"', {}),
+        ('SELECT MAX("ID") FROM "APP"."ORDERS"', {}),
+    ]
+
+
+def test_oracle_adapter_get_min_max_short_circuits_when_min_is_null() -> None:
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    table = TableIdentifier("APP", "ORDERS")
+    cur = _FakeCursor([[(None,)]])
+    conn = _FakeConnection(cur)
+    adapter = OracleThinAdapter(creds, connection_factory=lambda: conn)
+
+    assert adapter.get_min_max(table, "ID") == (None, None)
+    assert cur.executed == [('SELECT MIN("ID") FROM "APP"."ORDERS"', {})]
+    assert conn.closed is True
+
+
+def test_oracle_adapter_get_min_max_rejects_null_max_after_non_null_min() -> None:
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    table = TableIdentifier("APP", "ORDERS")
+    cur = _FakeCursor([[(Decimal("10"),)], [(None,)]])
+    conn = _FakeConnection(cur)
+    adapter = OracleThinAdapter(creds, connection_factory=lambda: conn)
+
+    with pytest.raises(PermanentOracleError, match="returned NULL after non-NULL MIN"):
+        adapter.get_min_max(table, "ID")
+    assert len(cur.executed) == 2
+    assert conn.closed is True
+
+
+def test_oracle_adapter_get_min_max_short_circuits_on_min_error() -> None:
+    class _FailingMinCursor(_FakeCursor):
+        def execute(self, sql: str, binds: object = None) -> None:
+            super().execute(sql, binds)
+            raise RuntimeError("ORA-03113: end-of-file on communication channel")
+
+    creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
+    table = TableIdentifier("APP", "ORDERS")
+    cur = _FailingMinCursor([])
+    conn = _FakeConnection(cur)
+    adapter = OracleThinAdapter(creds, connection_factory=lambda: conn)
+
+    with pytest.raises(TransientOracleError, match="ORA-03113"):
+        adapter.get_min_max(table, "ID")
+    assert len(cur.executed) == 1
+    assert conn.closed is True
 
 
 def test_oracle_adapter_count_rows_applies_range_and_null_chunk() -> None:
@@ -350,7 +405,7 @@ def test_oracle_adapter_handles_empty_min_max_and_multi_batch_read_chunk() -> No
     creds = OracleCredentials(user="ro", password="pw", dsn="db:1521/orcl")
     table = TableIdentifier("APP", "ORDERS")
     cols = (ColumnSpec("ID", "NUMBER", 18, 0),)
-    c_null = _FakeCursor([[(None, None)]])
+    c_null = _FakeCursor([[(None,)]])
     c_multi = _FakeCursor([[(Decimal("1"),)], [(Decimal("2"),)], []])
     c_empty = _FakeCursor([[]])
     conns = [_FakeConnection(c_null), _FakeConnection(c_multi), _FakeConnection(c_empty)]
@@ -432,7 +487,7 @@ def test_metadata_queries_log_debug_without_rows_field(caplog: pytest.LogCapture
     table = TableIdentifier("APP", "ORDERS")
     conns = [
         _FakeConnection(_FakeCursor([[("ID", "NUMBER", 18, 0, "N")]])),
-        _FakeConnection(_FakeCursor([[(Decimal("1"), Decimal("9"))]])),
+        _FakeConnection(_FakeCursor([[(Decimal("1"),)], [(Decimal("9"),)]])),
         _FakeConnection(_FakeCursor([[(42,)]])),
     ]
     logger = logging.getLogger("test.oracle.meta")
@@ -442,7 +497,7 @@ def test_metadata_queries_log_debug_without_rows_field(caplog: pytest.LogCapture
         adapter.get_min_max(table, "ID")
         adapter.count_rows(table)
 
-    assert len(caplog.records) == 3
+    assert len(caplog.records) == 4
     msgs = [r.getMessage() for r in caplog.records]
     assert all(r.levelno == logging.DEBUG for r in caplog.records)
     assert all("elapsed=" in m and "sql=" in m and "binds=" in m for m in msgs)
@@ -573,7 +628,7 @@ def test_oracle_adapter_applies_joins_to_min_max_read_chunk_and_count_rows() -> 
         joins=(join,),
         columns=(ColumnSelection("C", "NAME", "CUST_NAME"),),
     )
-    c_mm = _FakeCursor([[(1, 10)]])
+    c_mm = _FakeCursor([[(1,)], [(10,)]])
     c_rc = _FakeCursor([[("Alice",)], []])
     c_cnt = _FakeCursor([[(5,)]])
     conns = [_FakeConnection(c_mm), _FakeConnection(c_rc), _FakeConnection(c_cnt)]
@@ -593,6 +648,7 @@ def test_oracle_adapter_applies_joins_to_min_max_read_chunk_and_count_rows() -> 
     cnt = adapter.count_rows(cfg.identifier, split_key="ID", range_start=1)
 
     assert (mm, rows, cnt) == ((1, 10), [[["Alice"]]], 5)
-    assert 'INNER JOIN "APP"."CUSTOMERS" "C"' in c_mm.executed[0][0]
+    assert all('INNER JOIN "APP"."CUSTOMERS" "C"' in sql for sql, _ in c_mm.executed)
+    assert len(c_mm.executed) == 2
     assert 'SELECT "C"."NAME" AS "CUST_NAME" FROM "APP"."ORDERS" "O"' in c_rc.executed[0][0]
     assert 'SELECT COUNT(*) FROM "APP"."ORDERS" "O" INNER JOIN' in c_cnt.executed[0][0]
